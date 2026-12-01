@@ -137,7 +137,7 @@ def test_mock_full_branch_and_lineage(tmp_path):
              parent_receipt=out / 'ACT-P-receipt.json',
              submitter=_submitter(tmp_path), extractor=_extractor(tmp_path),
              screening_fn=_screen_pass, dry_run=False, approved=True)
-    assert n['status'] == 'completed'
+    assert n['status'] == 'completed', n
     h = _run(tmp_path, 'ACT-H', out, geometry=geometry,
              parent_state=out / 'ACT-N-state.npz',
              parent_receipt=out / 'ACT-N-receipt.json',

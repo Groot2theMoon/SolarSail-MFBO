@@ -6,6 +6,13 @@
   "membrane_instance": "MEMBRANE-1",
   "ray": [0.0, 0.0, -1.0],
   "base_geometry": "PATH_TO_REFERENCE_GEOMETRY_NPZ",
+  "convergence": {
+    "r_load_max": 1e-06,
+    "shape_relative_max": 0.001,
+    "shape_resolution_m": 1e-12,
+    "consecutive": 2,
+    "max_trials": 6
+  },
   "initial_stress": {
     "policy": "remove_cable_initial_stress",
     "rationale": "Actuated cables receive preload through prescribed end displacement; retaining their initial stress would double-count it."

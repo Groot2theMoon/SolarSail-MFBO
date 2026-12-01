@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+import run_fixed_anchor_problem as rfp
 import support_contract as sc
 from vendor import srp_load_kernel as kernel
 
@@ -199,13 +200,40 @@ def _validate_screening(screening: dict) -> dict:
     missing = [key for key in required if key not in screening]
     if missing:
         _fail('screening lacks keys: %s' % missing)
-    if screening.get('approved') is not False:
-        _fail('preparation contract must keep screening.approved=false')
+    approved = screening.get('approved')
+    if not isinstance(approved, bool):
+        _fail('screening.approved must be a boolean')
     for key in ('force_residual', 'moment_residual', 'anchor_displacement',
                 'cable_axial', 'energy_ratio'):
         if not isinstance(screening[key], dict):
             _fail('screening.%s must be an object' % key)
+    if approved:
+        try:
+            rfp.validate_mechanical_preflight(screening)
+        except rfp.PreflightError as exc:
+            _fail('approved screening lacks numeric gates: %s' % exc)
     return json.loads(json.dumps(screening))
+
+
+def _validate_convergence(value: dict) -> dict:
+    if not isinstance(value, dict):
+        _fail('convergence must be an object')
+    required = ('r_load_max', 'shape_relative_max', 'shape_resolution_m',
+                'consecutive', 'max_trials')
+    missing = [key for key in required if key not in value]
+    if missing:
+        _fail('convergence lacks keys: %s' % missing)
+    result = {}
+    for key in ('r_load_max', 'shape_relative_max', 'shape_resolution_m'):
+        result[key] = _finite(value[key], 'convergence.%s' % key)
+        if result[key] <= 0.0:
+            _fail('convergence.%s must be positive' % key)
+    for key in ('consecutive', 'max_trials'):
+        item = value[key]
+        if not isinstance(item, int) or isinstance(item, bool) or item < 1:
+            _fail('convergence.%s must be a positive integer' % key)
+        result[key] = item
+    return result
 
 
 def _validate_budget(budget: dict) -> dict:
@@ -370,6 +398,21 @@ def changed_ends(contract: dict, stage_id: str) -> List[str]:
     _fail('unknown stage %r' % stage_id)
 
 
+def extraction_contract(contract: dict) -> dict:
+    """Return the support-contract view consumed by the ODB extractor.
+
+    ``removal.nodes`` is used here as the membrane edge diagnostic set, not as
+    a boundary-condition removal instruction.
+    """
+    return {
+        'support_model': sc.SUPPORT_MODEL,
+        'membrane': contract['membrane'],
+        'removal': {'nodes': list(contract['edge_nodes'])},
+        'outer_anchors': contract['anchors'],
+        'constraints': contract['constraints'],
+    }
+
+
 def _source_contract_check(base_contract: Optional[dict], base_contract_path: Optional[Path],
                            provenance: dict, ends: List[dict],
                            membrane_instance: str) -> Optional[dict]:
@@ -491,6 +534,52 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
         _fail('at least one recovery-role end is required')
     end_by_id = {end['id']: end for end in ends}
 
+    ledger = _ledger_map(deck)
+    anchors = {}
+    for record in deck.boundaries:
+        for row in record.rows:
+            target = row.target
+            set_name = target.split('.', 1)[1] if '.' in target else target
+            if not (set_name.startswith('CABLE_') and set_name.endswith('_ENDSET')):
+                continue
+            nodes = deck.resolve_nset(target)
+            if not nodes:
+                _fail('anchor set %r resolves to no nodes' % target)
+            detail = anchors.setdefault(target, {
+                'instance': sorted({instance for instance, _ in nodes}),
+                'nodes': [[instance, int(label)] for instance, label in sorted(nodes)],
+                'rows': [],
+                'actuated': target in seen_sets,
+            })
+            detail['rows'].append({'scope': record.scope, 'dof1': row.dof1,
+                                   'dof2': row.dof2, 'value': row.value,
+                                   'line': row.line_no})
+    if not anchors:
+        _fail('no CABLE_*_ENDSET anchors found')
+    for target, detail in anchors.items():
+        covered = set()
+        for row in detail['rows']:
+            covered.update(range(row['dof1'], row['dof2'] + 1))
+        if not {1, 2, 3, 4, 5, 6} <= covered:
+            _fail('anchor %r is not fixed in U1-U6' % target)
+        for instance, label in detail['nodes']:
+            for dof in range(1, 7):
+                entry = ledger.get((instance, int(label), dof))
+                if entry is None or abs(float(entry['value'])) > 1e-15:
+                    _fail('anchor %s/%d DOF %d is not fixed at zero'
+                          % (instance, label, dof))
+        detail['end_id'] = next((end['id'] for end in ends
+                                 if end['end_set'] == target), None)
+    edge_nodes = sorted(sc.membrane_boundary_nodes(deck.parts[membrane_part]))
+    coupling_refs = {}
+    for coupling in deck.couplings:
+        nodes = deck.resolve_nset(coupling['ref_node'])
+        coupling_refs[coupling['name']] = {
+            'ref_node': coupling['ref_node'],
+            'nodes': [[instance, int(label)] for instance, label in sorted(nodes)],
+            'distributing': coupling['distributing'],
+        }
+
     stages = _validate_stage_graph(
         [_validate_stage(raw, index, end_by_id) for index, raw in
          enumerate(_require(case, 'stages', 'case'))])
@@ -516,6 +605,10 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
 
     screening = _validate_screening(_require(case, 'screening', 'case'))
     budget = _validate_budget(_require(case, 'submission_budget', 'case'))
+    convergence = _validate_convergence(case.get('convergence', {
+        'r_load_max': 1e-6, 'shape_relative_max': 1e-3,
+        'shape_resolution_m': 1e-12, 'consecutive': 2, 'max_trials': 6,
+    }))
     base_contract_info = _source_contract_check(
         base_contract, base_contract_path, provenance, ends, membrane_instance)
 
@@ -538,6 +631,9 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
                    'absorptivity': kernel.ABSORPTIVITY,
                    'reflectivity': kernel.REFLECTIVITY},
         'base_geometry': geometry_info,
+        'anchors': anchors,
+        'edge_nodes': edge_nodes,
+        'convergence': convergence,
         'ends': ends,
         'stages': stages,
         'initial_stress': {
@@ -555,6 +651,7 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
         },
         'constraints': {
             'couplings': deck.couplings,
+            'coupling_refs': coupling_refs,
             'ties': deck.ties,
             'surfaces': deck.surfaces,
         },
@@ -572,7 +669,7 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
             'actuated_ends_fixed_zero': True,
             'stages_ordered': True,
             'absolute_totals_only': True,
-            'screening_unapproved': True,
+            'screening_unapproved': not screening['approved'],
             'native_submission_unapproved': True,
         },
     }
@@ -591,13 +688,22 @@ def validate_contract(contract: dict) -> dict:
         _fail('contract digest mismatch')
     if contract.get('native_submission_approved') is not False:
         _fail('preparation contract must not grant native approval')
-    if contract.get('guards', {}).get('screening_unapproved') is not True:
-        _fail('screening guard is not frozen')
-    _validate_screening(contract.get('screening', {}))
+    screening = _validate_screening(contract.get('screening', {}))
+    if contract.get('guards', {}).get('screening_unapproved') != (not screening['approved']):
+        _fail('screening guard is inconsistent with the screening flag')
     _validate_budget(contract.get('submission_budget', {}))
+    _validate_convergence(contract.get('convergence', {}))
+    anchors = contract.get('anchors', {})
+    if not isinstance(anchors, dict) or not anchors:
+        _fail('contract has no anchor coverage')
+    if not isinstance(contract.get('edge_nodes'), list):
+        _fail('contract has no edge-node diagnostic set')
     ends = contract.get('ends', [])
     if not isinstance(ends, list) or not ends:
         _fail('contract has no ends')
+    for end in ends:
+        if end.get('end_set') not in anchors:
+            _fail('end %r is missing from anchor coverage' % end.get('id'))
     end_by_id = {end['id']: end for end in ends}
     stages = _validate_stage_graph([_validate_stage(stage, index, end_by_id)
                                     for index, stage in enumerate(contract.get('stages', []))])

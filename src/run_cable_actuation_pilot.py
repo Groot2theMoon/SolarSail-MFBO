@@ -279,10 +279,42 @@ def _reference_labels(deck_path: Path, contract: dict) -> np.ndarray:
     return np.asarray(sorted(int(label) for label in part['nodes']), dtype=np.int64)
 
 
-def _default_screening(contract: dict, state_path: Path, metadata_path: Path) -> dict:
-    return {'status': 'unavailable',
-            'mechanical_screen_passed': False,
-            'reason': 'numeric mechanical-screening gates are not approved'}
+def pilot_screening(contract: dict, stage_id: str, deck_path: Path,
+                    state_path: Path, metadata_path: Path,
+                    prepare_ledger_path: Optional[Path] = None) -> dict:
+    """Evaluate the full mechanical screen, including moving anchors.
+
+    The fixed-anchor zero-U gate is replaced by a local-axis comparison against
+    the stage's prescribed total. Applied SRP force/moment comes from the
+    prepare ledger generated with the current parent geometry.
+    """
+    loads = None
+    if prepare_ledger_path is not None and Path(prepare_ledger_path).exists():
+        loads = _load_json(Path(prepare_ledger_path)).get('loads')
+    applied_force = (loads or {}).get('resultant_force_N') if loads else None
+    applied_moment = (loads or {}).get('resultant_moment_Nm') if loads else None
+    if loads is None:
+        applied_force = [0.0, 0.0, 0.0]
+        applied_moment = [0.0, 0.0, 0.0]
+    totals = cac.effective_totals(contract, stage_id)
+    prescribed = {}
+    for end in contract['ends']:
+        prescribed['%s/%d' % (end['instance'], end['node_label'])] = {
+            'total_m': totals[end['id']],
+            'axis': end['local_frame']['x'],
+        }
+    tolerance = contract['screening']['anchor_displacement'].get('abs_tolerance')
+    screening_contract = cac.extraction_contract(contract)
+    config = {'mechanical_screen': contract['screening']}
+    deck = sc.parse_deck(Path(deck_path))
+    result = rfp.mechanical_screen(
+        Path(state_path), Path(metadata_path), screening_contract, config,
+        _stage_step(contract, stage_id), deck,
+        applied_force=applied_force, applied_moment=applied_moment,
+        prescribed=prescribed, prescribed_tolerance_m=tolerance)
+    result['stage'] = stage_id
+    result['applied_loads'] = {'force_N': applied_force, 'moment_Nm': applied_moment}
+    return result
 
 
 def _check_prepare_ledger(ledger_path: Path, deck_path: Path, contract: dict,
@@ -310,7 +342,7 @@ def _check_prepare_ledger(ledger_path: Path, deck_path: Path, contract: dict,
 def _write_receipt(outdir: Path, contract: dict, stage_id: str, deck: Path,
                    state_path: Path, metadata_path: Path, native: dict,
                    parent_receipt: Optional[dict], screening: dict,
-                   expected_labels=None) -> dict:
+                   expected_labels=None, extra: Optional[dict] = None) -> dict:
     state = _validate_state_file(state_path, contract, _stage_step(contract, stage_id),
                                  expected_labels=expected_labels)
     state_ok = True
@@ -341,9 +373,217 @@ def _write_receipt(outdir: Path, contract: dict, stage_id: str, deck: Path,
         'success': True,
         'created_utc': _utc_now(),
     }
+    if extra:
+        receipt.update(extra)
     path = outdir / ('%s-receipt.json' % stage_id)
     _write_json(path, receipt)
     return receipt
+
+
+def _submit_trial(deck_path: Path, job: str, step: str, submitter, runner,
+                  extractor, receipt_validator):
+    try:
+        if submitter is None:
+            if runner is None:
+                raise PilotError('native runner or submitter is required')
+            native = Path(runner.submit(
+                deck_path, job,
+                Path(__file__).parent / 'export_fixed_anchor_state.py'))
+        else:
+            native = Path(submitter(deck_path, job))
+        validator = receipt_validator or rfp.verify_native_receipt
+        native_receipt = validator(native, job)
+        if not native_receipt.get('valid'):
+            return {'status': 'native-failure', 'native_receipt': native_receipt}, None
+        if extractor is not None:
+            npz, meta = extractor(job, deck_path, step)
+        elif runner is not None:
+            npz, meta = runner.extract(job, deck_path, step)
+        else:
+            raise PilotError('extractor or runner is required')
+        return None, {'native': native, 'receipt': native_receipt,
+                      'npz': Path(npz), 'meta': Path(meta)}
+    except Exception as exc:
+        return {'status': 'failed', 'error': str(exc)}, None
+
+
+def _screening(contract, stage_id, deck_path, state_path, meta_path,
+               prepare_ledger_path, screening_fn):
+    if screening_fn is not None:
+        return screening_fn(contract, state_path, meta_path)
+    return pilot_screening(contract, stage_id, deck_path, state_path, meta_path,
+                           prepare_ledger_path)
+
+
+def _execute_preload(contract, stage_id, deck_path, prepare_ledger_path, outdir,
+                     ledger, submitter, runner, extractor, receipt_validator,
+                     screening_fn, parent_doc):
+    job = '%s_%s' % (contract['case'], stage_id.replace('-', '_'))
+    try:
+        ledger.begin(job, stage_id)
+    except (BudgetExhausted, ActiveJobError) as exc:
+        return {'status': 'budget-exhausted' if isinstance(exc, BudgetExhausted)
+                else 'active-job', 'stage': stage_id, 'error': str(exc)}
+    failure, payload = _submit_trial(deck_path, job,
+                                     _stage_step(contract, stage_id),
+                                     submitter, runner, extractor, receipt_validator)
+    if failure is not None:
+        ledger.finish(job, failure['status'], failure.get('native_receipt'))
+        return dict(failure, stage=stage_id)
+    state_path = outdir / ('%s-state.npz' % stage_id)
+    meta_path = outdir / ('%s-state.json' % stage_id)
+    state_path.write_bytes(payload['npz'].read_bytes())
+    meta_path.write_bytes(payload['meta'].read_bytes())
+    try:
+        screen = _screening(contract, stage_id, deck_path, state_path, meta_path,
+                            prepare_ledger_path, screening_fn)
+        receipt = _write_receipt(
+            outdir, contract, stage_id, deck_path, state_path, meta_path,
+            payload['receipt'], parent_doc, screen,
+            expected_labels=_reference_labels(deck_path, contract),
+            extra={'trial': 1, 'coupling_converged': True,
+                   'convergence_mode': 'preload'})
+        status = ('completed' if receipt['eligible_for_followup']
+                  else 'mechanical-screen-%s' % screen.get('status', 'unavailable'))
+        ledger.finish(job, status, payload['receipt'])
+        result = {'status': status, 'stage': stage_id, 'receipt': receipt,
+                  'state': str(state_path), 'budget': ledger.summary()}
+        _write_json(outdir / ('%s-status.json' % stage_id), result)
+        return result
+    except Exception as exc:
+        ledger.finish(job, 'failed', {'error': str(exc)})
+        return {'status': 'failed', 'stage': stage_id, 'error': str(exc)}
+
+
+def _execute_srp(contract, stage_id, parent_stage, parent_deck, base_geometry,
+                 parent_state, parent_doc, parent_labels, parent_u,
+                 first_deck, first_prepare, first_geometry, outdir, ledger,
+                 submitter, runner, extractor, receipt_validator, screening_fn):
+    step = _stage_step(contract, stage_id)
+    convergence = contract['convergence']
+    parent_u3 = rfp._align_u3(parent_labels, parent_u, parent_labels)
+    previous_labels, previous_u = parent_labels, parent_u
+    trials = []
+    consecutive = 0
+    for trial in range(1, convergence['max_trials'] + 1):
+        if trial == 1:
+            trial_deck = first_deck
+            trial_prepare = first_prepare
+            trial_geometry = Path(first_geometry)
+        else:
+            previous_state = outdir / ('%s-t%d-state.npz' % (stage_id, trial - 1))
+            if not previous_state.exists():
+                return {'status': 'partial-history', 'stage': stage_id,
+                        'trials': trials,
+                        'error': 'previous trial state is missing'}
+            geometry_info = build_current_geometry(
+                Path(base_geometry), previous_state, contract, step,
+                outdir / ('%s-t%d-geometry.npz' % (stage_id, trial)))
+            trial_geometry = Path(geometry_info['path'])
+            trial_deck = outdir / ('%s-t%d.inp' % (stage_id, trial))
+            trial_prepare = outdir / ('%s-t%d-prepare.json' % (stage_id, trial))
+            if trial_deck.exists():
+                _check_prepare_ledger(trial_prepare, trial_deck, contract, stage_id,
+                                      geometry=trial_geometry)
+            else:
+                prep.prepare_stage(parent_deck, trial_geometry, contract, stage_id,
+                                   trial_deck, trial_prepare)
+        job = '%s_%s_T%d' % (contract['case'], stage_id.replace('-', '_'), trial)
+        try:
+            ledger.begin(job, stage_id)
+        except (BudgetExhausted, ActiveJobError) as exc:
+            result = {'status': 'budget-exhausted' if isinstance(exc, BudgetExhausted)
+                      else 'active-job', 'stage': stage_id, 'trials': trials,
+                      'error': str(exc), 'budget': ledger.summary()}
+            _write_json(outdir / ('%s-status.json' % stage_id), result)
+            return result
+        failure, payload = _submit_trial(trial_deck, job, step, submitter, runner,
+                                         extractor, receipt_validator)
+        if failure is not None:
+            ledger.finish(job, failure['status'], failure.get('native_receipt'))
+            result = dict(failure, stage=stage_id, trials=trials)
+            _write_json(outdir / ('%s-status.json' % stage_id), result)
+            return result
+        state_path = outdir / ('%s-t%d-state.npz' % (stage_id, trial))
+        meta_path = outdir / ('%s-t%d-state.json' % (stage_id, trial))
+        state_path.write_bytes(payload['npz'].read_bytes())
+        meta_path.write_bytes(payload['meta'].read_bytes())
+        try:
+            state = _validate_state_file(state_path, contract, step,
+                                         expected_labels=parent_labels)
+            load_result = rfp.compute_r_load(trial_geometry, trial_deck, contract['ray'],
+                                              step_marker=step)
+            u3_current = rfp._align_u3(state['labels'], state['u'], parent_labels)
+            u3_previous = rfp._align_u3(previous_labels, previous_u, parent_labels)
+            shape = rfp.shape_metrics(
+                u3_current, u3_previous, parent_u3,
+                threshold=convergence['shape_relative_max'],
+                resolution_m=convergence['shape_resolution_m'])
+            screen = _screening(contract, stage_id, trial_deck, state_path, meta_path,
+                                trial_prepare, screening_fn)
+            load_pass = (load_result.get('r_load') is not None
+                         and load_result['r_load'] <= convergence['r_load_max'])
+            shape_pass = bool(shape.get('shape_pass'))
+            screen_pass = screen.get('mechanical_screen_passed') is True
+            trial_pass = bool(load_pass and shape_pass and screen_pass)
+            consecutive = consecutive + 1 if trial_pass else 0
+            converged = bool(consecutive >= convergence['consecutive'] and screen_pass)
+            record = {
+                'trial': trial, 'job': job, 'deck': str(trial_deck),
+                'deck_sha256': sc.sha256_file(trial_deck),
+                'geometry': str(trial_geometry),
+                'state': str(state_path),
+                'state_sha256': sc.sha256_file(state_path),
+                'r_load': load_result.get('r_load'),
+                'r_load_status': load_result.get('status'),
+                'shape': shape,
+                'mechanical_screen': screen,
+                'load_pass': bool(load_pass), 'shape_pass': shape_pass,
+                'screen_pass': screen_pass, 'trial_pass': trial_pass,
+                'consecutive_pass': consecutive,
+                'coupling_converged': converged,
+            }
+            trials.append(record)
+            _write_json(outdir / ('%s-trials.json' % stage_id), {'trials': trials})
+            ledger.finish(job, 'completed', payload['receipt'])
+        except Exception as exc:
+            ledger.finish(job, 'failed', {'error': str(exc)})
+            result = {'status': 'failed', 'stage': stage_id, 'trials': trials,
+                      'error': '%s: %s' % (type(exc).__name__, exc)}
+            _write_json(outdir / ('%s-status.json' % stage_id), result)
+            return result
+        if not screen_pass:
+            result = {'status': 'mechanical-screen-%s' % screen.get('status'),
+                      'stage': stage_id, 'trials': trials,
+                      'mechanical_screen_passed': False,
+                      'mechanical_screen': screen, 'budget': ledger.summary()}
+            _write_json(outdir / ('%s-status.json' % stage_id), result)
+            return result
+        if converged:
+            if trial > 1:
+                (outdir / ('%s.inp' % stage_id)).write_bytes(trial_deck.read_bytes())
+                (outdir / ('%s-prepare.json' % stage_id)).write_bytes(
+                    trial_prepare.read_bytes())
+            final_state = outdir / ('%s-state.npz' % stage_id)
+            final_meta = outdir / ('%s-state.json' % stage_id)
+            final_state.write_bytes(state_path.read_bytes())
+            final_meta.write_bytes(meta_path.read_bytes())
+            receipt = _write_receipt(
+                outdir, contract, stage_id, outdir / ('%s.inp' % stage_id),
+                final_state, final_meta, payload['receipt'], parent_doc, screen,
+                expected_labels=parent_labels,
+                extra={'trial': trial, 'coupling_converged': True,
+                       'trial_history': trials})
+            result = {'status': 'completed', 'stage': stage_id,
+                      'receipt': receipt, 'state': str(final_state),
+                      'trials': trials, 'budget': ledger.summary()}
+            _write_json(outdir / ('%s-status.json' % stage_id), result)
+            return result
+        previous_labels, previous_u = state['labels'], state['u']
+    result = {'status': 'criterion-not-met', 'stage': stage_id, 'trials': trials,
+              'budget': ledger.summary()}
+    _write_json(outdir / ('%s-status.json' % stage_id), result)
+    return result
 
 
 def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
@@ -387,6 +627,10 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
 
     parent_doc = None
     expected_labels = None
+    parent_labels = None
+    parent_u = None
+    parent_deck = None
+    base_geometry = None
     if parent_stage is not None:
         if parent_state is None or parent_receipt is None:
             raise PilotError('stage %s requires parent state and parent receipt' % stage_id)
@@ -395,6 +639,8 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
                                     require_eligible=True)
         parent_doc = parent['receipt']
         expected_labels = parent['labels']
+        parent_labels = parent['labels']
+        parent_u = parent['u']
         if parent_doc.get('step') != _stage_step(contract, parent_stage):
             raise StateReceiptError('parent receipt step differs from the contract')
         if parent_doc.get('eligible_for_followup') is not True:
@@ -426,6 +672,8 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
             prep.prepare_stage(parent_deck, current_geometry['path'], contract, stage_id,
                                deck_path, prepare_ledger_path)
 
+    cac.write_json(outdir / 'extraction-contract.json',
+                   cac.extraction_contract(contract))
     ledger = PilotLedger(outdir / 'submission-ledger.json', contract['submission_budget'])
     plan = {'status': 'dry-run' if dry_run else 'ready',
             'stage': stage_id, 'deck': str(deck_path),
@@ -443,51 +691,18 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
     if contract.get('native_submission_approved') is not False:
         raise PreflightError('contract approval flag changed; preparation contract is invalid')
 
-    job = '%s_%s' % (contract['case'], stage_id.replace('-', '_'))
-    try:
-        ledger.begin(job, stage_id)
-    except (BudgetExhausted, ActiveJobError) as exc:
-        return {'status': 'budget-exhausted' if isinstance(exc, BudgetExhausted)
-                else 'active-job', 'stage': stage_id, 'error': str(exc)}
-    try:
-        if submitter is None:
-            if runner is None:
-                raise PilotError('native runner or submitter is required')
-            native = Path(runner.submit(deck_path, job,
-                                        Path(__file__).parent / 'export_fixed_anchor_state.py'))
-        else:
-            native = Path(submitter(deck_path, job))
-        validator = receipt_validator or rfp.verify_native_receipt
-        native_receipt = validator(native, job)
-        if not native_receipt.get('valid'):
-            ledger.finish(job, 'native-failure', native_receipt)
-            return {'status': 'native-failure', 'stage': stage_id,
-                    'native_receipt': native_receipt}
-        if extractor is not None:
-            npz, meta = extractor(job, deck_path, _stage_step(contract, stage_id))
-        elif runner is not None:
-            npz, meta = runner.extract(job, deck_path, _stage_step(contract, stage_id))
-        else:
-            raise PilotError('extractor or runner is required')
-        state_path = outdir / ('%s-state.npz' % stage_id)
-        meta_path = outdir / ('%s-state.json' % stage_id)
-        state_path.write_bytes(Path(npz).read_bytes())
-        meta_path.write_bytes(Path(meta).read_bytes())
-        screen = (screening_fn(contract, state_path, meta_path)
-                  if screening_fn is not None else _default_screening(contract, state_path, meta_path))
-        reference_labels = _reference_labels(deck_path, contract)
-        receipt = _write_receipt(outdir, contract, stage_id, deck_path, state_path,
-                                 meta_path, native_receipt, parent_doc, screen,
-                                 expected_labels=reference_labels)
-        status = 'completed' if receipt['eligible_for_followup'] else 'screening-unavailable'
-        ledger.finish(job, status, native_receipt)
-        payload = {'status': status, 'stage': stage_id, 'receipt': receipt,
-                   'state': str(state_path), 'budget': ledger.summary()}
-        _write_json(outdir / ('%s-status.json' % stage_id), payload)
-        return payload
-    except Exception as exc:
-        ledger.finish(job, 'failed', {'error': str(exc)})
-        return {'status': 'failed', 'stage': stage_id, 'error': str(exc)}
+    if stage_id == 'ACT-P':
+        return _execute_preload(contract, stage_id, deck_path, prepare_ledger_path,
+                                outdir, ledger, submitter, runner, extractor,
+                                receipt_validator, screening_fn, parent_doc)
+    if (outdir / ('%s-trials.json' % stage_id)).exists():
+        raise PilotError('partial SRP trial history exists for %s; inspect or recover '
+                         'the trial directory before rerunning' % stage_id)
+    return _execute_srp(contract, stage_id, parent_stage, parent_deck, base_geometry,
+                        Path(parent_state), parent_doc, parent_labels, parent_u,
+                        deck_path, prepare_ledger_path, current_geometry['path'],
+                        outdir, ledger, submitter, runner, extractor,
+                        receipt_validator, screening_fn)
 
 
 def main(argv=None) -> int:
@@ -520,8 +735,11 @@ def main(argv=None) -> int:
     if args.execute and args.runner == 'ssh':
         if not args.ssh_host or not args.remote_temp:
             parser.error('--ssh-host and --remote-temp are required for SSH execution')
-        runner = rfp.SshRunner(args.outdir, args.contract, 'cable-actuation', args.ssh_host,
-                               args.remote_temp)
+        contract = _load_json(args.contract)
+        extraction_path = args.outdir / 'extraction-contract.json'
+        cac.write_json(extraction_path, cac.extraction_contract(contract))
+        runner = rfp.SshRunner(args.outdir, extraction_path, 'cable-actuation',
+                               args.ssh_host, args.remote_temp)
     result = run_stage(args.contract, args.stage, args.outdir,
                        source=args.source, geometry=args.geometry,
                        parent_state=args.parent_state, parent_receipt=args.parent_receipt,

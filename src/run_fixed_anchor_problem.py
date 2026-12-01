@@ -262,10 +262,11 @@ def _align_u3(labels_source, u_source, labels_target) -> np.ndarray:
 
 
 # ---- load / shape metrics ------------------------------------------------
-def compute_r_load(geometry: Path, deck: Path, ray) -> dict:
+def compute_r_load(geometry: Path, deck: Path, ray, step_marker='Step-SRP') -> dict:
     nodes, elements, signs = kernel.load_case(geometry)
     f_new, per_element = kernel.surface_loads(nodes, elements, signs, ray=ray)
-    applied = prep.parse_cload_block(Path(deck).read_text(encoding='utf-8'))
+    applied = prep.parse_cload_block(Path(deck).read_text(encoding='utf-8'),
+                                     step_marker=step_marker)
     numerator = 0.0
     denominator = 0.0
     for label, vector in f_new.items():
@@ -535,7 +536,8 @@ def _energy_gate(metadata: dict, step: str, gate: dict) -> dict:
 
 def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: dict,
                       step: str, deck: sc.Deck, applied_force=None,
-                      applied_moment=None) -> dict:
+                      applied_moment=None, prescribed=None,
+                      prescribed_tolerance_m=None) -> dict:
     manifest = config.get('mechanical_screen', {})
     try:
         validate_mechanical_preflight(manifest)
@@ -553,6 +555,7 @@ def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: 
     force_sum = np.zeros(3)
     moment_sum = np.zeros(3)
     anchor_displacements = {}
+    prescribed_checks = {}
     anchor_coordinate_sources = {}
     anchor_required = [(target, instance, int(label))
                        for target, detail in anchor_sets.items()
@@ -591,7 +594,27 @@ def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: 
         vector = rf[rf_order[label]]
         force_sum += vector
         moment_sum += np.cross(xyz - origin, vector)
-        anchor_displacements['%s/%d' % (instance, label)] = float(np.linalg.norm(u[u_order[label]]))
+        key = '%s/%d' % (instance, label)
+        u_vector = np.asarray(u[u_order[label]], dtype=float)
+        if prescribed and key in prescribed:
+            entry = prescribed[key]
+            axis = np.asarray(entry['axis'], dtype=float)
+            norm = float(np.linalg.norm(axis))
+            if not norm > 0.0:
+                anchor_missing.append('%s prescribed axis is zero' % key)
+                continue
+            axis = axis / norm
+            total = float(entry['total_m'])
+            along = float(np.dot(u_vector, axis))
+            perpendicular = float(np.linalg.norm(u_vector - along * axis))
+            prescribed_checks[key] = {
+                'total_m': total, 'along_m': along,
+                'error_m': abs(along - total),
+                'perpendicular_m': perpendicular,
+                'axis': [float(v) for v in axis],
+            }
+        else:
+            anchor_displacements[key] = float(np.linalg.norm(u_vector))
     anchor_complete = not anchor_missing
     coverage['anchor'] = {'required': len(anchor_required), 'complete': anchor_complete,
                           'missing': anchor_missing}
@@ -619,13 +642,36 @@ def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: 
     if moment_residual is not None and moment_residual > float(manifest['moment_residual']['abs_tolerance']):
         failures.append('anchor moment residual %.3e exceeds gate' % moment_residual)
     anchor_tol = float(manifest['anchor_displacement']['abs_tolerance'])
+    prescribed_tol = (float(prescribed_tolerance_m)
+                      if prescribed_tolerance_m is not None else anchor_tol)
+    fixed_max = max(anchor_displacements.values()) if anchor_displacements else None
+    prescribed_max = (max(value['error_m'] for value in prescribed_checks.values())
+                      if prescribed_checks else None)
+    prescribed_perp_max = (max(value['perpendicular_m'] for value in prescribed_checks.values())
+                           if prescribed_checks else None)
     details['anchor_displacement'] = {'values_m': anchor_displacements,
-                                      'max_m': max(anchor_displacements.values()) if anchor_displacements else None,
+                                      'max_m': fixed_max,
                                       'tolerance_m': anchor_tol,
+                                      'scope': 'fixed anchors only',
                                       'coordinate_sources': anchor_coordinate_sources,
                                       'unit': manifest['anchor_displacement']['unit']}
-    if anchor_displacements and max(anchor_displacements.values()) > anchor_tol:
-        failures.append('anchor displacement exceeds gate')
+    details['prescribed_displacement'] = {
+        'checks': prescribed_checks,
+        'max_error_m': prescribed_max,
+        'max_perpendicular_m': prescribed_perp_max,
+        'tolerance_m': prescribed_tol,
+        'scope': 'moving anchors compared with the prescribed local-axis total; not zero-U',
+        'unit': manifest['anchor_displacement']['unit'],
+    }
+    if fixed_max is not None and fixed_max > anchor_tol:
+        failures.append('fixed anchor displacement %.3e exceeds gate %.3e'
+                        % (fixed_max, anchor_tol))
+    if prescribed_max is not None and prescribed_max > prescribed_tol:
+        failures.append('prescribed anchor total error %.3e exceeds gate %.3e'
+                        % (prescribed_max, prescribed_tol))
+    if prescribed_perp_max is not None and prescribed_perp_max > prescribed_tol:
+        failures.append('prescribed anchor perpendicular drift %.3e exceeds gate %.3e'
+                        % (prescribed_perp_max, prescribed_tol))
 
     cable_instances = []
     for target, detail in anchor_sets.items():
