@@ -1,0 +1,11 @@
+{
+  "schema": "vendored-source/v1",
+  "source": "srp_load_kernel.py",
+  "source_context": "private high-preload response worktree (path withheld)",
+  "source_sha256": "64032283cbcf00f31d87c9d4825b575b976a032adee947aacd7cae199c3adeec",
+  "deployed": "src/vendor/srp_load_kernel.py",
+  "deployed_sha256": "64032283cbcf00f31d87c9d4825b575b976a032adee947aacd7cae199c3adeec",
+  "purpose": "SRP consistent nodal load kernel; copied byte-for-byte",
+  "imported_as": "vendor.srp_load_kernel",
+  "provenance_note": "The private source worktree path is withheld from this code-only publication. Source and deployed digests are identical and pin the exact bytes."
+}

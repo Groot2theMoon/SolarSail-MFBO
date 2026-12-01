@@ -25,3 +25,7 @@
 # 시드표는 헤더의 sha 가 **파일 바이트**와 대조된다(aba_imperfection.file_token).
 #   줄바꿈을 정규화하면 seed_gate 가 "소스 모드표가 바뀜"으로 오판한다 -> 바이트 그대로 보존.
 code/seeds/*.txt binary
+
+# fixed-anchor publication: the vendored SRP kernel must stay byte-identical
+# to its pinned source revision, including CRLF from the Windows source tree.
+src/vendor/srp_load_kernel.py -text

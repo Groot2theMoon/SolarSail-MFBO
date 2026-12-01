@@ -1,0 +1,79 @@
+{
+  "support_model": "fixed_anchor_cable_supported_v1",
+  "model_id": "fixed-anchor-C0-preload-v1",
+  "case": "C0",
+  "problem": "C0F-PRELOAD",
+  "parent": "PATH_TO_DERIVED_PRELOAD_PARENT_INP",
+  "parent_contract": "PATH_TO_SUPPORT_CONTRACT_JSON",
+  "derivation": "PATH_TO_DERIVATION_JSON",
+  "base_geometry": "PATH_TO_REFERENCE_GEOMETRY_NPZ",
+  "ray": [
+    0.0,
+    0.08715574274765817,
+    -0.9961946980917455
+  ],
+  "outdir": "artifacts/runs/C0-preload",
+  "job_prefix": "SailFA_C0_PRELOAD",
+  "remote_dir": "sail-fa-c0-preload",
+  "global_submission_cap": 1,
+  "case_submission_cap": 1,
+  "max_trials": 1,
+  "convergence": {
+    "r_load_max": 1e-06,
+    "shape_relative_max": 0.001,
+    "shape_resolution_m": 1e-12,
+    "consecutive": 2
+  },
+  "mechanical_screen": {
+    "schema": "fixed-anchor-native-preflight/v1",
+    "approved": false,
+    "approval_note": "NOT APPROVED. Numeric gates are intentionally null; the driver must reject a native submission until an operator supplies evidence-backed values. This file does not grant native-run approval.",
+    "force_residual": {
+      "unit": "N",
+      "scale": null,
+      "abs_tolerance": null
+    },
+    "moment_residual": {
+      "unit": "N*m",
+      "scale": null,
+      "abs_tolerance": null
+    },
+    "anchor_displacement": {
+      "unit": "m",
+      "abs_tolerance": null
+    },
+    "cable_axial": {
+      "compression_tolerance_N": null,
+      "tension_margin_N": null,
+      "slack_strain_threshold": null,
+      "area_source": "per-instance solid section; no global area fallback",
+      "strain_policy": "E11 diagnostic only; slack/compression gate uses axial force"
+    },
+    "energy_ratio": {
+      "numerator": "ALLSD",
+      "denominator": "ALLIE",
+      "region": null,
+      "interval": "step",
+      "min_denominator": null,
+      "max_ratio": null,
+      "note": "exact requested step+region only; step interval uses step-added ALLSD/ALLIE history"
+    },
+    "edge_displacement": {
+      "mode": "report_only",
+      "abs_max_m": null
+    },
+    "vf": {
+      "mode": "record_only"
+    }
+  },
+  "optical_stability": {
+    "mode": "report_only",
+    "required_for_coupling_convergence": false
+  },
+  "native_submission_approved": false,
+  "notes": [
+    "Template only. mechanical_screen.approved=false blocks the native preflight.",
+    "Do not submit until the preflight numeric gates are approved.",
+    "Replace PATH_TO_* placeholders with local paths; this template bundles no private inputs or results."
+  ]
+}
