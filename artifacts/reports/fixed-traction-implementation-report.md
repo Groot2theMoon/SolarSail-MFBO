@@ -4,6 +4,7 @@
 - 기준 branch: `diag/cable-actuation-pilot-v1`
 - 기준 commit: `198d5ed6a9a7d1451742453c919d10b4ce1dda27`
 - 2차 검토 대상 commit: `7e4bfc73fab6ed90f08f0a8b810fc77061c1b554`
+- 3차 검토 대상 commit: `6d864e894fb23f1084bd26bb316e53ead02caa1d`
 - native 제출: **0회**. ODB open, Abaqus 실행, native smoke 모두 하지 않았습니다.
 - 기존 SRP v1 경로와 vendor SRP kernel은 보존했습니다.
 
@@ -69,7 +70,9 @@ M = integral[(x - O) cross (q * direction)] dA_current
 - 다른 load model receipt로 resume하면 거부합니다.
 - resume 시 prepare ledger의 output digest뿐 아니라 actual stage deck을 현재 계약으로 다시 검증하고, v2 load model 일치도 확인합니다.
 - traction 결과의 `state_sha256`과 `step`이 terminal state와 다르면 오류로 처리해 screening/follow-up을 차단합니다.
-- v2 native 제출 전에 geometry의 labels/connectivity를 membrane part와 대조하고, 계약 `base_geometry.sha256`이 있으면 정확히 일치해야 합니다. U-only 적분은 frozen base geometry가 없으면 거부합니다.
+- v2 native 제출 전에 geometry의 labels/connectivity를 membrane part와 대조하고, 계약 `base_geometry.sha256`이 있으면 정확히 일치해야 합니다.
+- v2 reference geometry는 instance transform을 적용한 전역 좌표를 source deck과 `1e-6 m` 절대오차로 비교합니다. 좌표가 다른 geometry는 hash 동결 전과 제출 전 모두 거부합니다.
+- U-only 적분은 source와 일치하는 frozen base geometry가 없으면 거부합니다.
 - applied traction moment와 반력 moment는 같은 global reference point를 사용하며, 사용한 기준점을 결과에 기록합니다. moving anchor에 COORD가 없으면 reference 좌표와 전역 U로 현재 좌표를 복원합니다.
 - v2 단일 stage CLI는 parent만 필수로 두고, geometry는 v1 SRP deck 준비에서만 필수입니다.
 - 형상/면적 자료가 없으면 zero fallback 대신 screening `unavailable`이며 follow-up 불가입니다.
@@ -80,7 +83,7 @@ M = integral[(x - O) cross (q * direction)] dA_current
 
 ```text
 python -m pytest tests/ -q
-160 passed
+164 passed
 ```
 
 - 기존 v1/SRP 회귀와 legacy fixed-anchor 테스트를 포함한 전체 suite입니다.
@@ -102,6 +105,9 @@ python -m pytest tests/ -q
   - 선행 ACT-P total 변조와 ACT-H 숨은 boundary 거부
   - removed actuated initial stress 재추가 및 중복 assignment 거부
   - frozen geometry hash/connectivity 불일치와 U-only unfrozen geometry 거부
+  - source와 다른 reference 좌표의 hash 동결 거부
+  - instance rotation을 포함한 reference geometry 통과 및 불일치 거부
+  - 일치하는 frozen geometry에서 U-only 적분 통과
   - 비영 reference point에서 applied/reaction moment 공통 기준점
   - v2 단일 stage CLI geometry 생략
   - v2에서 SRP load/r_load 호출 시 테스트 실패

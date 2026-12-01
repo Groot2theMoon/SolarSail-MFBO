@@ -1,9 +1,11 @@
 import copy
 import json
 
+import numpy as np
 import pytest
 
 import cable_actuation_contract as cac
+import support_contract as sc
 from conftest import FIXTURES
 
 FIXTURE = FIXTURES / 'cable_actuation_fixture.inp'
@@ -45,6 +47,59 @@ def test_v2_rejects_srp_fields():
         case[key] = value
         with pytest.raises(cac.ActuationContractError, match='must not declare'):
             _build(case)
+
+
+def _membrane_geometry(path, deck, coords):
+    labels = np.asarray(sorted(deck.parts['MEMBRANE']['nodes']), dtype=np.int64)
+    np.savez_compressed(
+        path, node_labels=labels,
+        node_xyz_m=np.asarray(coords, dtype=float),
+        connectivity_S8R5=np.asarray([[1, 3, 5, 7, 2, 4, 6, 8]], dtype=np.int64),
+        element_labels_S8R5=np.asarray([1], dtype=np.int64),
+        face_sign_S8R5=np.asarray([1], dtype=np.int8),
+        connectivity_STRI65=np.empty((0, 6), dtype=np.int64),
+        element_labels_STRI65=np.empty((0,), dtype=np.int64),
+        face_sign_STRI65=np.empty((0,), dtype=np.int8))
+    return path
+
+
+def test_v2_base_geometry_must_match_source_coordinates(tmp_path):
+    deck = sc.parse_deck(FIXTURE)
+    labels = sorted(deck.parts['MEMBRANE']['nodes'])
+    coords = np.asarray([deck.instance_point('MEMBRANE-1', int(label))
+                         for label in labels])
+    coords[:, 0] *= 2.0
+    geometry = _membrane_geometry(tmp_path / 'scaled.npz', deck, coords)
+    case = copy.deepcopy(CASE)
+    case['base_geometry'] = str(geometry)
+    with pytest.raises(cac.ActuationContractError, match='coordinates differ'):
+        _build(case)
+
+
+def test_v2_base_geometry_accepts_instance_transform(tmp_path):
+    text = FIXTURE.read_text(encoding='utf-8').replace(
+        '*Instance, name=MEMBRANE-1, part=MEMBRANE\n',
+        '*Instance, name=MEMBRANE-1, part=MEMBRANE\n'
+        '0., 0., 0., 0., 0., 1., 30.\n', 1)
+    source = tmp_path / 'rotated.inp'
+    source.write_text(text, encoding='utf-8')
+    deck = sc.parse_deck(source)
+    labels = sorted(deck.parts['MEMBRANE']['nodes'])
+    coords = np.asarray([deck.instance_point('MEMBRANE-1', int(label))
+                         for label in labels])
+    geometry = _membrane_geometry(tmp_path / 'rotated.npz', deck, coords)
+    case = copy.deepcopy(CASE)
+    case['base_geometry'] = str(geometry)
+    contract = cac.build_contract(source, case)
+    assert contract['base_geometry']['sha256'] == sc.sha256_file(geometry)
+
+    original = sc.parse_deck(FIXTURE)
+    original_coords = np.asarray([original.instance_point('MEMBRANE-1', int(label))
+                                  for label in labels])
+    wrong = _membrane_geometry(tmp_path / 'unrotated.npz', original, original_coords)
+    case['base_geometry'] = str(wrong)
+    with pytest.raises(cac.ActuationContractError, match='coordinates differ'):
+        cac.build_contract(source, case)
 
 
 def test_v2_rejects_invalid_quadrature_contract():

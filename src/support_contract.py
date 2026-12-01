@@ -340,6 +340,33 @@ def _parse_boundary_record(block: Block, scope: str) -> BoundaryRecord:
                           amplitude=block.params.get('amplitude'))
 
 
+REFERENCE_COORD_ATOL_M = 1e-6
+
+
+def reference_coordinate_mismatches(deck: Deck, instance: str, nodes: dict,
+                                    atol_m: float = REFERENCE_COORD_ATOL_M) -> List[str]:
+    """Compare instance-qualified reference coordinates with the source deck."""
+    if instance not in deck.instances:
+        return ['unknown instance %r' % instance]
+    part = deck.parts[deck.instances[instance]['part']]
+    expected = {int(label) for label in part['nodes']}
+    actual = {int(label) for label in nodes}
+    mismatches = []
+    if actual != expected:
+        mismatches.append('labels differ: missing=%s extra=%s'
+                          % (sorted(expected - actual)[:5],
+                             sorted(actual - expected)[:5]))
+    for label in sorted(expected & actual):
+        xyz = nodes[label]
+        if len(xyz) != 3 or not all(math.isfinite(float(v)) for v in xyz):
+            mismatches.append('%d has non-finite coordinates' % label)
+            continue
+        reference = deck.instance_point(instance, label)
+        if any(abs(float(a) - float(b)) > atol_m for a, b in zip(xyz, reference)):
+            mismatches.append('%d differs from source reference' % label)
+    return mismatches
+
+
 def parse_deck(path: Path) -> Deck:
     path = Path(path)
     text = path.read_text(encoding='utf-8')

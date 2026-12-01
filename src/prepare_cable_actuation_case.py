@@ -248,6 +248,20 @@ def validate_geometry_identity(geometry: Path, contract: dict, deck_path: Path) 
             'signs': len(signs)}
 
 
+def validate_reference_geometry(geometry: Path, contract: dict,
+                                deck_path: Path) -> dict:
+    """Validate labels/connectivity and source-reference coordinates for v2."""
+    identity = validate_geometry_identity(geometry, contract, deck_path)
+    deck = sc.parse_deck(Path(deck_path))
+    nodes, _, _ = kernel.load_case(Path(geometry))
+    mismatches = sc.reference_coordinate_mismatches(
+        deck, contract['membrane']['instance'], nodes)
+    if mismatches:
+        _fail('reference geometry coordinates differ from source: %s'
+              % mismatches[:5])
+    return identity
+
+
 def _srp_loads(geometry: Path, contract: dict, deck: sc.Deck) -> dict:
     nodes, elements, signs = _geometry_mesh(geometry, contract, deck)
     ray = tuple(float(v) for v in contract['ray'])

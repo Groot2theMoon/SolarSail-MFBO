@@ -278,7 +278,7 @@ def build_current_geometry(base_geometry: Path, state_path: Path, contract: dict
 
 
 def _check_v2_geometry(geometry_path: Path, contract: dict, deck_path: Path) -> dict:
-    identity = prep.validate_geometry_identity(geometry_path, contract, deck_path)
+    identity = prep.validate_reference_geometry(geometry_path, contract, deck_path)
     frozen = contract.get('base_geometry')
     if frozen is not None:
         if identity['sha256'] != frozen.get('sha256'):

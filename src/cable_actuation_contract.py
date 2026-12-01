@@ -705,6 +705,14 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
         geometry_path = Path(case['base_geometry'])
         if not geometry_path.exists():
             _fail('base_geometry does not exist: %s' % geometry_path)
+        if mode == 'v2':
+            from vendor import srp_load_kernel as geometry_loader
+            nodes, _, _ = geometry_loader.load_case(geometry_path)
+            mismatches = sc.reference_coordinate_mismatches(
+                deck, membrane_instance, nodes)
+            if mismatches:
+                _fail('base_geometry coordinates differ from the source reference: %s'
+                      % mismatches[:5])
         geometry_info = {'path': str(geometry_path),
                          'sha256': sha256_file(geometry_path),
                          'bytes': geometry_path.stat().st_size}

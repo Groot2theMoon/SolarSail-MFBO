@@ -278,12 +278,41 @@ def test_geometry_hash_mismatch_blocks_before_submission(tmp_path):
     assert len(calls) == 1
     z = np.load(geometry)
     payload = {key: z[key] for key in z.files}
-    coords = np.asarray(payload['node_xyz_m'], dtype=float).copy()
-    coords[:, 0] *= 2.0
-    payload['node_xyz_m'] = coords
+    payload['note'] = np.asarray(['same-coordinates-different-bytes'])
     altered = tmp_path / 'altered-geometry.npz'
     np.savez_compressed(altered, **payload)
     with pytest.raises(pilot.PilotError, match='frozen base_geometry'):
+        pilot.run_stage(contract_path, 'ACT-N', out, geometry=altered,
+                        parent_state=out / 'ACT-P-state.npz',
+                        parent_receipt=out / 'ACT-P-receipt.json',
+                        submitter=submit, extractor=_extractor(tmp_path),
+                        dry_run=True)
+    assert len(calls) == 1
+
+
+def test_geometry_coordinate_mismatch_blocks_before_submission(tmp_path):
+    geometry = _geometry(tmp_path)
+    case = copy.deepcopy(CASE)
+    case['base_geometry'] = str(geometry)
+    contract = cac.build_contract(FIXTURE, case)
+    contract_path = tmp_path / 'contract-with-geometry.json'
+    cac.write_json(contract_path, contract)
+    submit, calls = _submitter(tmp_path)
+    out = tmp_path / 'out'
+    p = pilot.run_stage(contract_path, 'ACT-P', out, source=FIXTURE,
+                        submitter=submit, extractor=_extractor(tmp_path),
+                        screening_fn=_screen_pass, dry_run=False, approved=True,
+                        approval_token=contract['contract_sha256'])
+    assert p['status'] == 'completed', p
+    assert len(calls) == 1
+    z = np.load(geometry)
+    payload = {key: z[key] for key in z.files}
+    coords = np.asarray(payload['node_xyz_m'], dtype=float).copy()
+    coords[:, 0] *= 2.0
+    payload['node_xyz_m'] = coords
+    altered = tmp_path / 'altered-coordinates.npz'
+    np.savez_compressed(altered, **payload)
+    with pytest.raises(prep.PrepareError, match='coordinates differ'):
         pilot.run_stage(contract_path, 'ACT-N', out, geometry=altered,
                         parent_state=out / 'ACT-P-state.npz',
                         parent_receipt=out / 'ACT-P-receipt.json',

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import fixed_surface_traction as fst
+import support_contract as sc
 
 
 def _square(z_mid=0.0):
@@ -112,6 +113,40 @@ def test_u_only_state_requires_frozen_base_geometry(tmp_path):
     }
     with pytest.raises(fst.TractionError, match='frozen base_geometry'):
         fst.evaluate_state(geometry, state, contract, 'Step-ACT-N')
+
+
+def test_u_only_state_accepts_matching_frozen_base_geometry(tmp_path):
+    nodes, _ = _square()
+    coord = np.asarray([nodes[index + 1] for index in range(8)])
+    geometry = tmp_path / 'geometry.npz'
+    np.savez_compressed(
+        geometry, node_labels=np.asarray(range(1, 9), dtype=np.int64),
+        node_xyz_m=coord,
+        connectivity_S8R5=np.asarray([[1, 3, 5, 7, 2, 4, 6, 8]], dtype=np.int64),
+        element_labels_S8R5=np.asarray([1], dtype=np.int64),
+        face_sign_S8R5=np.asarray([1], dtype=np.int8),
+        connectivity_STRI65=np.empty((0, 6), dtype=np.int64),
+        element_labels_STRI65=np.empty((0,), dtype=np.int64),
+        face_sign_STRI65=np.empty((0,), dtype=np.int8))
+    state = tmp_path / 'state.npz'
+    np.savez_compressed(
+        state, **{'labels__MEMBRANE-1': np.asarray(range(1, 9), dtype=np.int64),
+                  'terminal__Step-ACT-N__MEMBRANE-1__U': np.zeros((8, 3))})
+    contract = {
+        'membrane': {'instance': 'MEMBRANE-1'},
+        'load_model': fst.LOAD_MODEL,
+        'base_geometry': {'path': str(geometry), 'sha256': sc.sha256_file(geometry)},
+        'traction': {
+            'magnitude_Pa': 1.0,
+            'direction_global': [0.0, 0.0, -1.0],
+            'reference_point_global': [0.0, 0.0, 0.0],
+            'surface': {'element_labels': [1]},
+        },
+    }
+    result = fst.evaluate_state(geometry, state, contract, 'Step-ACT-N')
+    assert result['coordinate_source'] == 'base+U'
+    assert result['status'] == 'ok'
+    assert result['area_current_m2'] == pytest.approx(1.0)
 
 
 def test_quadrature_records_absolute_moment_error(tmp_path):
