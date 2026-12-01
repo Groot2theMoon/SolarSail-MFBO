@@ -1,0 +1,140 @@
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+import cable_actuation_contract as cac
+import prepare_cable_actuation_case as prep
+import support_contract as sc
+from conftest import FIXTURES
+
+FIXTURE = FIXTURES / 'cable_actuation_fixture.inp'
+CASE = json.loads((FIXTURES / 'cable_actuation_fixed_traction_case.json')
+                  .read_text(encoding='utf-8'))
+
+
+def _prepared(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    contract = cac.build_contract(FIXTURE, copy.deepcopy(CASE))
+    source = tmp_path / 'source.inp'
+    source.write_bytes(FIXTURE.read_bytes())
+    out = tmp_path / 'out'
+    prep.prepare_all(source, contract, out, None)
+    return contract, out
+
+
+def _load_blocks(deck, step_name):
+    inside = False
+    blocks = []
+    for block in deck.blocks:
+        if block.name == 'step' and block.params.get('name') == step_name:
+            inside = True
+            continue
+        if block.name == 'end step' and inside:
+            break
+        if inside and block.name in ('cload', 'dsload', 'dload'):
+            blocks.append(block)
+    return blocks
+
+
+def _rewrite(path, old, new):
+    text = path.read_text(encoding='utf-8')
+    if old not in text:
+        raise AssertionError('tamper target not found: %r' % old[:80])
+    path.write_text(text.replace(old, new, 1), encoding='utf-8')
+
+
+def test_v2_decks_insert_one_surface_and_dsload_only_in_act_n(tmp_path):
+    contract, out = _prepared(tmp_path)
+    p = sc.parse_deck(out / 'ACT-P.inp')
+    n = sc.parse_deck(out / 'ACT-N.inp')
+    h = sc.parse_deck(out / 'ACT-H.inp')
+    d = sc.parse_deck(out / 'ACT-D.inp')
+    c = sc.parse_deck(out / 'ACT-C.inp')
+    assert p.steps == ['Step-GlobalTension', 'Step-ACT-P']
+    assert n.steps == ['Step-GlobalTension', 'Step-ACT-P', 'Step-ACT-N']
+    surface_blocks = [block for block in p.blocks
+                      if block.name == 'surface'
+                      and block.params.get('name') == 'SAIL_LOAD_SURFACE']
+    assert len(surface_blocks) == 1
+    assert surface_blocks[0].params.get('type').lower() == 'element'
+    assert surface_blocks[0].data()[0][1].strip() == 'SAIL_LOAD_ELSET, SPOS'
+    assert p.assembly_elsets['SAIL_LOAD_ELSET']['labels'] == {1}
+    assert _load_blocks(p, 'Step-ACT-P') == []
+    dsloads = _load_blocks(n, 'Step-ACT-N')
+    assert len(dsloads) == 1
+    assert dsloads[0].params.get('op', '').lower() == 'mod'
+    assert dsloads[0].params.get('follower', '').lower() == 'no'
+    assert dsloads[0].params.get('constant resultant', '').lower() == 'no'
+    row = dsloads[0].data()[0][1]
+    assert row.startswith('SAIL_LOAD_SURFACE, TRVEC,')
+    assert float(row.split(',')[2]) == pytest.approx(contract['traction']['magnitude_Pa'])
+    step_block = [block for block in n.blocks
+                  if block.name == 'step' and block.params.get('name') == 'Step-ACT-N'][0]
+    assert step_block.params.get('amplitude', '').lower() == 'ramp'
+    assert _load_blocks(h, 'Step-ACT-H') == []
+    assert _load_blocks(d, 'Step-ACT-D') == []
+    assert _load_blocks(c, 'Step-ACT-C') == []
+    for stage in ('ACT-P', 'ACT-N', 'ACT-H', 'ACT-D', 'ACT-C'):
+        cac.validate_stage_deck(out / ('%s.inp' % stage), contract, stage)
+
+
+@pytest.mark.parametrize('old,new,match', [
+    ('follower=NO', 'follower=YES', 'FOLLOWER'),
+    ('constant resultant=NO', 'constant resultant=YES', 'CONSTANT RESULTANT'),
+    ('SAIL_LOAD_SURFACE, TRVEC,', 'SAIL_LOAD_SURFACE, P,', 'TRVEC'),
+    ('SAIL_LOAD_ELSET, SPOS', 'SAIL_LOAD_ELSET, SNEG', 'row must be'),
+])
+def test_invalid_traction_deck_variants_are_rejected(tmp_path, old, new, match):
+    contract, out = _prepared(tmp_path)
+    _rewrite(out / 'ACT-N.inp', old, new)
+    with pytest.raises(cac.ActuationContractError, match=match):
+        cac.validate_stage_deck(out / 'ACT-N.inp', contract, 'ACT-N')
+
+
+def test_removing_surface_or_dsload_from_inherited_stage_is_rejected(tmp_path):
+    contract, out = _prepared(tmp_path)
+    path = out / 'ACT-H.inp'
+    lines = path.read_text(encoding='utf-8').splitlines()
+    elset = next(i for i, line in enumerate(lines)
+                 if line.startswith('*Elset, elset=SAIL_LOAD_ELSET'))
+    surface = next(i for i, line in enumerate(lines)
+                   if line.startswith('*Surface, type=ELEMENT, name=SAIL_LOAD_SURFACE'))
+    path.write_text('\n'.join(lines[:elset] + lines[surface + 2:]) + '\n', encoding='utf-8')
+    with pytest.raises(cac.ActuationContractError, match='load surface'):
+        cac.validate_stage_deck(path, contract, 'ACT-H')
+
+
+def test_adding_dsload_to_inherited_stage_is_rejected(tmp_path):
+    contract, out = _prepared(tmp_path)
+    path = out / 'ACT-H.inp'
+    _rewrite(path, '*Step, name=Step-ACT-H, nlgeom=YES, inc=10000\n',
+             '*Step, name=Step-ACT-H, nlgeom=YES, inc=10000\n'
+             '*Dsload, op=MOD, follower=NO, constant resultant=NO\n'
+             'SAIL_LOAD_SURFACE, TRVEC, 8.78372736e-06, 0.0, 0.0, -1.0\n')
+    with pytest.raises(cac.ActuationContractError, match='inherit'):
+        cac.validate_stage_deck(path, contract, 'ACT-H')
+
+
+def test_missing_or_duplicate_surface_membership_is_rejected(tmp_path):
+    contract, out = _prepared(tmp_path)
+    path = out / 'ACT-N.inp'
+    _rewrite(path, '*Elset, elset=SAIL_LOAD_ELSET, instance=MEMBRANE-1\n1\n',
+             '*Elset, elset=SAIL_LOAD_ELSET, instance=MEMBRANE-1\n')
+    with pytest.raises(cac.ActuationContractError, match='membership'):
+        cac.validate_stage_deck(path, contract, 'ACT-N')
+    contract, out = _prepared(tmp_path / 'second')
+    path = out / 'ACT-N.inp'
+    _rewrite(path, 'SAIL_LOAD_ELSET, SPOS', 'SAIL_LOAD_ELSET, SPOS\nSAIL_LOAD_ELSET, SPOS')
+    with pytest.raises(cac.ActuationContractError, match='exactly one face row'):
+        cac.validate_stage_deck(path, contract, 'ACT-N')
+
+
+def test_v2_prepare_does_not_require_geometry(tmp_path):
+    contract = cac.build_contract(FIXTURE, copy.deepcopy(CASE))
+    source = tmp_path / 'source.inp'
+    source.write_bytes(FIXTURE.read_bytes())
+    result = prep.prepare_all(source, contract, tmp_path / 'out', None)
+    assert result['status'] == 'prepared'
+    assert (tmp_path / 'out' / 'ACT-N.inp').exists()

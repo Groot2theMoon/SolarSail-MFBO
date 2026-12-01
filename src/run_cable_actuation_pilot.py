@@ -23,6 +23,7 @@ from typing import Callable, Optional
 import numpy as np
 
 import cable_actuation_contract as cac
+import fixed_surface_traction as fst
 import prepare_cable_actuation_case as prep
 import run_fixed_anchor_problem as rfp
 import support_contract as sc
@@ -197,7 +198,10 @@ def load_state_receipt(receipt_path: Path, contract: dict, stage_id: str,
         raise StateReceiptError('state receipt parent stage differs')
     if receipt.get('step') != _stage_step(contract, stage_id):
         raise StateReceiptError('state receipt step differs')
-    if list(receipt.get('ray', [])) != [float(v) for v in contract['ray']]:
+    if contract.get('schema') == cac.SCHEMA_V2:
+        if receipt.get('load_model') != contract.get('load_model'):
+            raise StateReceiptError('state receipt load_model differs')
+    elif list(receipt.get('ray', [])) != [float(value) for value in contract['ray']]:
         raise StateReceiptError('state receipt ray differs')
     if receipt.get('success') is not True:
         raise StateReceiptError('state receipt is not a success')
@@ -281,21 +285,39 @@ def _reference_labels(deck_path: Path, contract: dict) -> np.ndarray:
 
 def pilot_screening(contract: dict, stage_id: str, deck_path: Path,
                     state_path: Path, metadata_path: Path,
-                    prepare_ledger_path: Optional[Path] = None) -> dict:
+                    prepare_ledger_path: Optional[Path] = None,
+                    applied=None) -> dict:
     """Evaluate the full mechanical screen, including moving anchors.
 
     The fixed-anchor zero-U gate is replaced by a local-axis comparison against
-    the stage's prescribed total. Applied SRP force/moment comes from the
-    prepare ledger generated with the current parent geometry.
+    the stage's prescribed total. For v1 SRP the applied force/moment comes from
+    the prepare ledger. For v2 fixed traction it must come from the completed
+    state integration; a missing result is unavailable, never zero.
     """
+    is_v2 = contract.get('schema') == cac.SCHEMA_V2
     loads = None
-    if prepare_ledger_path is not None and Path(prepare_ledger_path).exists():
-        loads = _load_json(Path(prepare_ledger_path)).get('loads')
-    applied_force = (loads or {}).get('resultant_force_N') if loads else None
-    applied_moment = (loads or {}).get('resultant_moment_Nm') if loads else None
-    if loads is None:
-        applied_force = [0.0, 0.0, 0.0]
-        applied_moment = [0.0, 0.0, 0.0]
+    if is_v2:
+        if applied is None:
+            return {'status': 'unavailable', 'mechanical_screen_passed': False,
+                    'stage': stage_id,
+                    'reason': 'current-area traction result unavailable; '
+                              'geometry or state fields are missing',
+                    'load_model': contract.get('load_model')}
+        applied_force = applied.get('force_N')
+        applied_moment = applied.get('moment_Nm')
+        if applied_force is None or applied_moment is None:
+            return {'status': 'unavailable', 'mechanical_screen_passed': False,
+                    'stage': stage_id,
+                    'reason': 'traction result lacks force/moment',
+                    'load_model': contract.get('load_model')}
+    else:
+        if prepare_ledger_path is not None and Path(prepare_ledger_path).exists():
+            loads = _load_json(Path(prepare_ledger_path)).get('loads')
+        applied_force = (loads or {}).get('resultant_force_N') if loads else None
+        applied_moment = (loads or {}).get('resultant_moment_Nm') if loads else None
+        if loads is None:
+            applied_force = [0.0, 0.0, 0.0]
+            applied_moment = [0.0, 0.0, 0.0]
     totals = cac.effective_totals(contract, stage_id)
     prescribed = {}
     for end in contract['ends']:
@@ -313,7 +335,12 @@ def pilot_screening(contract: dict, stage_id: str, deck_path: Path,
         applied_force=applied_force, applied_moment=applied_moment,
         prescribed=prescribed, prescribed_tolerance_m=tolerance)
     result['stage'] = stage_id
-    result['applied_loads'] = {'force_N': applied_force, 'moment_Nm': applied_moment}
+    result['applied_loads'] = {'force_N': applied_force, 'moment_Nm': applied_moment,
+                               'load_model': contract.get('load_model'),
+                               'area_basis': 'current' if is_v2 else 'srp_cload'}
+    if is_v2:
+        result['traction'] = applied
+        result['current_area_m2'] = applied.get('area_current_m2')
     return result
 
 
@@ -358,7 +385,6 @@ def _write_receipt(outdir: Path, contract: dict, stage_id: str, deck: Path,
         'parent_state_sha256': (parent_receipt.get('state_sha256')
                                 if parent_receipt else None),
         'step': _stage_step(contract, stage_id),
-        'ray': list(contract['ray']),
         'deck_sha256': sc.sha256_file(deck),
         'state_path': str(state_path),
         'state_sha256': sc.sha256_file(state_path),
@@ -366,13 +392,20 @@ def _write_receipt(outdir: Path, contract: dict, stage_id: str, deck: Path,
         'metadata_path': str(metadata_path),
         'native': native,
         'native_completed': True,
+        'analysis_completed': True,
         'state_export_valid': state_ok,
         'mechanical_screen_passed': passed,
+        'screening_status': screening.get('status', 'unavailable'),
         'eligible_for_followup': eligible,
         'screening': screening,
         'success': True,
         'created_utc': _utc_now(),
     }
+    if contract.get('schema') == cac.SCHEMA_V2:
+        receipt['load_model'] = contract['load_model']
+        receipt['srp_convergence'] = 'not_applicable'
+    else:
+        receipt['ray'] = list(contract['ray'])
     if extra:
         receipt.update(extra)
     path = outdir / ('%s-receipt.json' % stage_id)
@@ -408,16 +441,16 @@ def _submit_trial(deck_path: Path, job: str, step: str, submitter, runner,
 
 
 def _screening(contract, stage_id, deck_path, state_path, meta_path,
-               prepare_ledger_path, screening_fn):
+               prepare_ledger_path, screening_fn, applied=None):
     if screening_fn is not None:
         return screening_fn(contract, state_path, meta_path)
     return pilot_screening(contract, stage_id, deck_path, state_path, meta_path,
-                           prepare_ledger_path)
+                           prepare_ledger_path, applied=applied)
 
 
 def _execute_preload(contract, stage_id, deck_path, prepare_ledger_path, outdir,
                      ledger, submitter, runner, extractor, receipt_validator,
-                     screening_fn, parent_doc):
+                     screening_fn, parent_doc, applied=None):
     job = '%s_%s' % (contract['case'], stage_id.replace('-', '_'))
     try:
         ledger.begin(job, stage_id)
@@ -436,7 +469,7 @@ def _execute_preload(contract, stage_id, deck_path, prepare_ledger_path, outdir,
     meta_path.write_bytes(payload['meta'].read_bytes())
     try:
         screen = _screening(contract, stage_id, deck_path, state_path, meta_path,
-                            prepare_ledger_path, screening_fn)
+                            prepare_ledger_path, screening_fn, applied=applied)
         receipt = _write_receipt(
             outdir, contract, stage_id, deck_path, state_path, meta_path,
             payload['receipt'], parent_doc, screen,
@@ -453,6 +486,75 @@ def _execute_preload(contract, stage_id, deck_path, prepare_ledger_path, outdir,
     except Exception as exc:
         ledger.finish(job, 'failed', {'error': str(exc)})
         return {'status': 'failed', 'stage': stage_id, 'error': str(exc)}
+
+
+def _execute_fixed_traction(contract, stage_id, deck_path, prepare_ledger_path,
+                            outdir, ledger, submitter, runner, extractor,
+                            receipt_validator, screening_fn, parent_doc,
+                            parent_labels, geometry_path):
+    step = _stage_step(contract, stage_id)
+    job = '%s_%s' % (contract['case'], stage_id.replace('-', '_'))
+    try:
+        ledger.begin(job, stage_id)
+    except (BudgetExhausted, ActiveJobError) as exc:
+        return {'status': 'budget-exhausted' if isinstance(exc, BudgetExhausted)
+                else 'active-job', 'stage': stage_id, 'error': str(exc)}
+    failure, payload = _submit_trial(deck_path, job, step, submitter, runner,
+                                     extractor, receipt_validator)
+    if failure is not None:
+        ledger.finish(job, failure['status'], failure.get('native_receipt'))
+        return dict(failure, stage=stage_id)
+    state_path = outdir / ('%s-state.npz' % stage_id)
+    meta_path = outdir / ('%s-state.json' % stage_id)
+    state_path.write_bytes(payload['npz'].read_bytes())
+    meta_path.write_bytes(payload['meta'].read_bytes())
+    traction = None
+    traction_error = None
+    applied = None
+    try:
+        if stage_id == 'ACT-P':
+            cac.validate_stage_deck(deck_path, contract, 'ACT-P')
+            applied = {'force_N': [0.0, 0.0, 0.0],
+                       'moment_Nm': [0.0, 0.0, 0.0],
+                       'mode': 'preload_no_load',
+                       'load_model': contract['load_model']}
+        elif geometry_path is None:
+            traction_error = 'geometry is missing; current-area traction is unavailable'
+        else:
+            try:
+                traction = fst.evaluate_state(Path(geometry_path), state_path,
+                                              contract, step)
+                applied = traction
+            except Exception as exc:
+                traction_error = '%s: %s' % (type(exc).__name__, exc)
+        screen = _screening(contract, stage_id, deck_path, state_path, meta_path,
+                            prepare_ledger_path, screening_fn, applied=applied)
+        expected_labels = (_reference_labels(deck_path, contract)
+                           if stage_id == 'ACT-P' else parent_labels)
+        receipt = _write_receipt(
+            outdir, contract, stage_id, deck_path, state_path, meta_path,
+            payload['receipt'], parent_doc, screen,
+            expected_labels=expected_labels,
+            extra={'load_model': contract['load_model'],
+                   'analysis_completed': True,
+                   'srp_convergence': 'not_applicable',
+                   'traction': traction,
+                   'traction_error': traction_error,
+                   'current_area_m2': (traction.get('area_current_m2')
+                                       if traction else None),
+                   'area_basis': 'current' if stage_id != 'ACT-P' else 'no_load'})
+        status = ('completed' if receipt['eligible_for_followup']
+                  else 'mechanical-screen-%s' % screen.get('status', 'unavailable'))
+        ledger.finish(job, status, payload['receipt'])
+        result = {'status': status, 'stage': stage_id, 'receipt': receipt,
+                  'state': str(state_path), 'traction': traction,
+                  'traction_error': traction_error, 'budget': ledger.summary()}
+        _write_json(outdir / ('%s-status.json' % stage_id), result)
+        return result
+    except Exception as exc:
+        ledger.finish(job, 'failed', {'error': str(exc)})
+        return {'status': 'failed', 'stage': stage_id,
+                'error': '%s: %s' % (type(exc).__name__, exc)}
 
 
 def _execute_srp(contract, stage_id, parent_stage, parent_deck, base_geometry,
@@ -604,6 +706,7 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
     outdir.mkdir(parents=True, exist_ok=True)
     stage = next(item for item in contract['stages'] if item['id'] == stage_id)
     parent_stage = stage['parent']
+    is_v2 = contract.get('schema') == cac.SCHEMA_V2
 
     existing_receipt_path = outdir / ('%s-receipt.json' % stage_id)
     if existing_receipt_path.exists() and parent_stage is not None:
@@ -655,6 +758,15 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
             _check_prepare_ledger(prepare_ledger_path, deck_path, contract, stage_id)
         else:
             prep.prepare_preload(source_path, contract, deck_path, prepare_ledger_path)
+    elif is_v2:
+        parent_deck = outdir / ('%s.inp' % parent_stage)
+        if not parent_deck.exists():
+            raise PilotError('parent deck is missing: %s' % parent_deck)
+        if deck_path.exists():
+            _check_prepare_ledger(prepare_ledger_path, deck_path, contract, stage_id)
+        else:
+            prep.prepare_stage(parent_deck, None, contract, stage_id,
+                               deck_path, prepare_ledger_path)
     else:
         base_geometry = _base_geometry(contract, geometry)
         if parent_state is None:
@@ -691,6 +803,14 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
     if contract.get('native_submission_approved') is not False:
         raise PreflightError('contract approval flag changed; preparation contract is invalid')
 
+    if is_v2:
+        geometry_path = geometry
+        if geometry_path is None and contract.get('base_geometry'):
+            geometry_path = Path(contract['base_geometry']['path'])
+        return _execute_fixed_traction(
+            contract, stage_id, deck_path, prepare_ledger_path, outdir, ledger,
+            submitter, runner, extractor, receipt_validator, screening_fn,
+            parent_doc, parent_labels, geometry_path)
     if stage_id == 'ACT-P':
         return _execute_preload(contract, stage_id, deck_path, prepare_ledger_path,
                                 outdir, ledger, submitter, runner, extractor,
@@ -711,7 +831,9 @@ def main(argv=None) -> int:
     parser.add_argument('--stage', required=True, choices=cac.STAGE_IDS)
     parser.add_argument('--outdir', required=True, type=Path)
     parser.add_argument('--source', type=Path)
-    parser.add_argument('--geometry', type=Path)
+    parser.add_argument('--geometry', type=Path,
+                        help='reference mesh: required for v1 SRP preparation; '
+                             'used for v2 current-area postprocessing, not deck generation')
     parser.add_argument('--parent-state', type=Path)
     parser.add_argument('--parent-receipt', type=Path)
     parser.add_argument('--runner', choices=('ssh', 'none'), default='none')

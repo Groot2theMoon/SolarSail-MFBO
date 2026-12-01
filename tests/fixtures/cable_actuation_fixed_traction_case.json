@@ -1,0 +1,149 @@
+{
+  "schema": "cable-actuation-contract/v2",
+  "support_model": "actuated_fivepoint_sail_v1",
+  "case": "ACT-FIXED-TRACTION-SYNTHETIC",
+  "base_step": "Step-GlobalTension",
+  "membrane_instance": "MEMBRANE-1",
+  "load_model": "fixed_direction_current_area_v1",
+  "traction": {
+    "magnitude_Pa": 8.78372736e-06,
+    "direction_global": [0.0, 0.0, -1.0],
+    "distribution": "uniform",
+    "area_basis": "current",
+    "follower": false,
+    "constant_resultant": false,
+    "coordinate_system": "global",
+    "surface_name": "SAIL_LOAD_SURFACE",
+    "surface_elset_name": "SAIL_LOAD_ELSET",
+    "surface_side": "SPOS",
+    "reference_point_global": [0.0, 0.0, 0.0]
+  },
+  "initial_stress": {
+    "policy": "remove_cable_initial_stress",
+    "rationale": "Actuated cables receive preload through prescribed end displacement; retaining their initial stress would double-count it."
+  },
+  "ends": [
+    {
+      "id": "left",
+      "role": "defect",
+      "end_set": "CABLE_LEFT_ENDSET",
+      "start_set": "CABLE_LEFT_STARTSET"
+    },
+    {
+      "id": "cl",
+      "role": "recovery",
+      "end_set": "CABLE_CL_ENDSET",
+      "start_set": "CABLE_CL_STARTSET"
+    },
+    {
+      "id": "cr",
+      "role": "recovery",
+      "end_set": "CABLE_CR_ENDSET",
+      "start_set": "CABLE_CR_STARTSET"
+    }
+  ],
+  "stages": [
+    {
+      "id": "ACT-P",
+      "kind": "preload",
+      "parent": null,
+      "step_name": "Step-ACT-P",
+      "load_policy": "none",
+      "period": 1.0,
+      "initial_increment": 0.01,
+      "min_increment": 1e-08,
+      "max_increment": 0.1,
+      "boundary_totals": {
+        "left": {"total_m": 0.002},
+        "cl": {"total_m": 0.001},
+        "cr": {"total_m": 0.001}
+      }
+    },
+    {
+      "id": "ACT-N",
+      "kind": "traction",
+      "parent": "ACT-P",
+      "step_name": "Step-ACT-N",
+      "load_policy": "fixed_direction_current_area",
+      "period": 1.0,
+      "initial_increment": 0.01,
+      "min_increment": 1e-08,
+      "max_increment": 0.1,
+      "boundary_totals": "inherit"
+    },
+    {
+      "id": "ACT-H",
+      "kind": "hold",
+      "parent": "ACT-N",
+      "step_name": "Step-ACT-H",
+      "load_policy": "fixed_direction_current_area",
+      "period": 1.0,
+      "initial_increment": 0.01,
+      "min_increment": 1e-08,
+      "max_increment": 0.1,
+      "boundary_totals": "inherit"
+    },
+    {
+      "id": "ACT-D",
+      "kind": "defect",
+      "parent": "ACT-N",
+      "step_name": "Step-ACT-D",
+      "load_policy": "fixed_direction_current_area",
+      "period": 1.0,
+      "initial_increment": 0.01,
+      "min_increment": 1e-08,
+      "max_increment": 0.1,
+      "boundary_totals": {
+        "left": {"total_m": -0.001}
+      }
+    },
+    {
+      "id": "ACT-C",
+      "kind": "recovery",
+      "parent": "ACT-D",
+      "step_name": "Step-ACT-C",
+      "load_policy": "fixed_direction_current_area",
+      "period": 1.0,
+      "initial_increment": 0.01,
+      "min_increment": 1e-08,
+      "max_increment": 0.1,
+      "boundary_totals": {
+        "cl": {"total_m": 0.0015},
+        "cr": {"total_m": 0.0015}
+      }
+    }
+  ],
+  "screening": {
+    "schema": "fixed-anchor-native-preflight/v1",
+    "approved": false,
+    "approval_note": "NOT APPROVED. Numeric gates are intentionally null.",
+    "force_residual": {"unit": "N", "scale": null, "abs_tolerance": null},
+    "moment_residual": {"unit": "N*m", "scale": null, "abs_tolerance": null},
+    "anchor_displacement": {"unit": "m", "abs_tolerance": null},
+    "cable_axial": {
+      "compression_tolerance_N": null,
+      "tension_margin_N": null,
+      "area_source": "per-instance solid section",
+      "strain_policy": "E11 diagnostic only"
+    },
+    "energy_ratio": {
+      "numerator": "ALLSD",
+      "denominator": "ALLIE",
+      "region": null,
+      "interval": "step",
+      "min_denominator": null,
+      "max_ratio": null
+    },
+    "edge_displacement": {"mode": "report_only", "abs_max_m": null},
+    "vf": {"mode": "record_only"}
+  },
+  "submission_budget": {
+    "act_p": 1,
+    "act_n": 6,
+    "act_h": 6,
+    "act_d": 6,
+    "act_c": 0,
+    "total": 19,
+    "native_submission_approved": false
+  }
+}

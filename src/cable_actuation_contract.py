@@ -32,15 +32,23 @@ from vendor import srp_load_kernel as kernel
 
 SUPPORT_MODEL = 'actuated_fivepoint_sail_v1'
 SCHEMA = 'cable-actuation-contract/v1'
+SCHEMA_V2 = 'cable-actuation-contract/v2'
+LOAD_MODEL_FIXED_TRACTION = 'fixed_direction_current_area_v1'
 STAGE_SCHEMA = 'cable-actuation-stage-validation/v1'
 PREPARE_SCHEMA = 'cable-actuation-prepare/v1'
 STAGE_IDS = ('ACT-P', 'ACT-N', 'ACT-H', 'ACT-D', 'ACT-C')
-STAGE_KINDS = {'ACT-P': 'preload', 'ACT-N': 'srp', 'ACT-H': 'hold',
-               'ACT-D': 'defect', 'ACT-C': 'recovery'}
 STAGE_PARENTS = {'ACT-P': None, 'ACT-N': 'ACT-P', 'ACT-H': 'ACT-N',
                  'ACT-D': 'ACT-N', 'ACT-C': 'ACT-D'}
+STAGE_KINDS = {'ACT-P': 'preload', 'ACT-N': 'srp', 'ACT-H': 'hold',
+               'ACT-D': 'defect', 'ACT-C': 'recovery'}
 STAGE_LOADS = {'ACT-P': 'none', 'ACT-N': 'srp', 'ACT-H': 'srp',
                'ACT-D': 'srp', 'ACT-C': 'srp'}
+STAGE_KINDS_V2 = {'ACT-P': 'preload', 'ACT-N': 'traction', 'ACT-H': 'hold',
+                  'ACT-D': 'defect', 'ACT-C': 'recovery'}
+STAGE_LOADS_V2 = {'ACT-P': 'none', 'ACT-N': 'fixed_direction_current_area',
+                  'ACT-H': 'fixed_direction_current_area',
+                  'ACT-D': 'fixed_direction_current_area',
+                  'ACT-C': 'fixed_direction_current_area'}
 END_ROLES = ('defect', 'recovery')
 
 
@@ -171,6 +179,8 @@ def _check_base_deck(deck: sc.Deck, case: dict, base_step: str) -> dict:
               % (base_step, deck.steps))
     if any(block.name == 'cload' for block in deck.blocks):
         _fail('source deck already contains *Cload')
+    if any(block.name in ('dsload', 'dload') for block in deck.blocks):
+        _fail('source deck already contains a distributed load')
     if deck.amplitudes:
         _fail('source deck contains *Amplitude; the actuated family declares its own history')
     if deck.transforms:
@@ -213,6 +223,94 @@ def _validate_screening(screening: dict) -> dict:
         except rfp.PreflightError as exc:
             _fail('approved screening lacks numeric gates: %s' % exc)
     return json.loads(json.dumps(screening))
+
+
+def _validate_traction(case: dict, deck: sc.Deck, membrane_instance: str,
+                       membrane_part: str) -> dict:
+    traction = _require(case, 'traction', 'case')
+    if case.get('load_model') != LOAD_MODEL_FIXED_TRACTION:
+        _fail('v2 load_model must be %s' % LOAD_MODEL_FIXED_TRACTION)
+    if not isinstance(traction, dict):
+        _fail('traction must be an object')
+    required = ('magnitude_Pa', 'direction_global', 'distribution', 'area_basis',
+                'follower', 'constant_resultant', 'coordinate_system',
+                'surface_name', 'surface_side', 'reference_point_global')
+    missing = [key for key in required if key not in traction]
+    if missing:
+        _fail('traction lacks keys: %s' % missing)
+    magnitude = _finite(traction['magnitude_Pa'], 'traction.magnitude_Pa')
+    if magnitude <= 0.0:
+        _fail('traction.magnitude_Pa must be positive')
+    direction = np.asarray(traction['direction_global'], dtype=float)
+    if direction.shape != (3,) or not np.all(np.isfinite(direction)):
+        _fail('traction.direction_global must have three finite components')
+    if not math.isclose(float(np.linalg.norm(direction)), 1.0,
+                        rel_tol=0.0, abs_tol=1e-12):
+        _fail('traction.direction_global must be a unit vector; no silent normalization')
+    origin = np.asarray(traction['reference_point_global'], dtype=float)
+    if origin.shape != (3,) or not np.all(np.isfinite(origin)):
+        _fail('traction.reference_point_global must have three finite components')
+    if traction['distribution'] != 'uniform':
+        _fail('traction.distribution must be uniform')
+    if traction['area_basis'] != 'current':
+        _fail('traction.area_basis must be current')
+    if traction['follower'] is not False:
+        _fail('traction.follower must be false')
+    if traction['constant_resultant'] is not False:
+        _fail('traction.constant_resultant must be false')
+    if traction['coordinate_system'] != 'global':
+        _fail('traction.coordinate_system must be global')
+    side = str(traction['surface_side']).upper()
+    if side not in ('SPOS', 'SNEG'):
+        _fail('traction.surface_side must be SPOS or SNEG')
+    surface_name = traction['surface_name']
+    elset_name = traction.get('surface_elset_name', 'SAIL_LOAD_ELSET')
+    if not isinstance(surface_name, str) or not surface_name:
+        _fail('traction.surface_name is empty')
+    if not isinstance(elset_name, str) or not elset_name:
+        _fail('traction.surface_elset_name is empty')
+    if surface_name in deck.surfaces:
+        _fail('traction surface name %r already exists in the source deck' % surface_name)
+    if elset_name in deck.assembly_elsets:
+        _fail('traction elset name %r already exists in the assembly' % elset_name)
+    for part in deck.parts.values():
+        if elset_name in part.get('elsets', {}):
+            _fail('traction elset name %r already exists in a part' % elset_name)
+    part = deck.parts[membrane_part]
+    labels = []
+    types = set()
+    for label, etype, _ in part['elements']:
+        if etype not in ('S8R5', 'STRI65'):
+            _fail('membrane element %d has unsupported type %r' % (label, etype))
+        labels.append(int(label))
+        types.add(etype)
+    if not labels:
+        _fail('membrane part has no shell elements for the traction surface')
+    if len(labels) != len(set(labels)):
+        _fail('duplicate membrane element labels')
+    surface = {
+        'name': surface_name,
+        'type': 'ELEMENT',
+        'elset_name': elset_name,
+        'side': side,
+        'instance': membrane_instance,
+        'element_labels': sorted(labels),
+        'element_count': len(labels),
+        'element_types': sorted(types),
+    }
+    surface['digest'] = sc.canonical_sha256(surface)
+    return {
+        'load_model': LOAD_MODEL_FIXED_TRACTION,
+        'magnitude_Pa': magnitude,
+        'direction_global': [float(v) for v in direction],
+        'reference_point_global': [float(v) for v in origin],
+        'distribution': 'uniform',
+        'area_basis': 'current',
+        'follower': False,
+        'constant_resultant': False,
+        'coordinate_system': 'global',
+        'surface': surface,
+    }
 
 
 def _validate_convergence(value: dict) -> dict:
@@ -269,18 +367,21 @@ def _normalise_total(value, end_id: str, stage_id: str) -> dict:
     return {'total_m': _finite(value['total_m'], '%s/%s total_m' % (stage_id, end_id))}
 
 
-def _validate_stage(stage: dict, index: int, end_by_id: dict) -> dict:
+def _validate_stage(stage: dict, index: int, end_by_id: dict,
+                    mode: str = 'v1') -> dict:
     if not isinstance(stage, dict):
         _fail('stage %d must be an object' % index)
     stage_id = _require(stage, 'id', 'stage %d' % index)
     if stage_id not in STAGE_IDS:
         _fail('unknown stage id %r' % stage_id)
-    if stage.get('kind') != STAGE_KINDS[stage_id]:
-        _fail('%s kind must be %r' % (stage_id, STAGE_KINDS[stage_id]))
+    kinds = STAGE_KINDS_V2 if mode == 'v2' else STAGE_KINDS
+    loads = STAGE_LOADS_V2 if mode == 'v2' else STAGE_LOADS
+    if stage.get('kind') != kinds[stage_id]:
+        _fail('%s kind must be %r' % (stage_id, kinds[stage_id]))
     if stage.get('parent') != STAGE_PARENTS[stage_id]:
         _fail('%s parent must be %r' % (stage_id, STAGE_PARENTS[stage_id]))
-    if stage.get('load_policy') != STAGE_LOADS[stage_id]:
-        _fail('%s load_policy must be %r' % (stage_id, STAGE_LOADS[stage_id]))
+    if stage.get('load_policy') != loads[stage_id]:
+        _fail('%s load_policy must be %r' % (stage_id, loads[stage_id]))
     step_name = _require(stage, 'step_name', stage_id)
     if step_name != 'Step-%s' % stage_id:
         _fail('%s step_name must be %r' % (stage_id, 'Step-%s' % stage_id))
@@ -332,16 +433,16 @@ def _validate_stage(stage: dict, index: int, end_by_id: dict) -> dict:
         for end_id in normalised:
             if end_by_id[end_id]['role'] != 'recovery':
                 _fail('ACT-C may only change recovery-role ends, got %r' % end_id)
-    return {'id': stage_id, 'kind': STAGE_KINDS[stage_id],
+    return {'id': stage_id, 'kind': kinds[stage_id],
             'parent': STAGE_PARENTS[stage_id], 'step_name': step_name,
-            'load_policy': STAGE_LOADS[stage_id],
+            'load_policy': loads[stage_id],
             'period': period, 'initial_increment': initial,
             'min_increment': minimum, 'max_increment': maximum,
             'boundary_totals': normalised, 'changes': sorted(changes),
             'amplitude': None}
 
 
-def _validate_stage_graph(stages: List[dict]) -> List[dict]:
+def _validate_stage_graph(stages: List[dict], mode: str = 'v1') -> List[dict]:
     by_id = {stage['id']: stage for stage in stages}
     if len(by_id) != len(stages):
         _fail('duplicate stage id')
@@ -447,6 +548,22 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
         _fail('source deck does not exist: %s' % source)
     if case.get('support_model') != SUPPORT_MODEL:
         _fail('case support_model must be %s' % SUPPORT_MODEL)
+    case_schema = case.get('schema')
+    if case_schema == SCHEMA_V2:
+        schema = SCHEMA_V2
+        mode = 'v2'
+    elif case_schema in (None, SCHEMA, 'cable-actuation-case/v1'):
+        schema = SCHEMA
+        mode = 'v1'
+    else:
+        _fail('unsupported contract schema %r' % case_schema)
+    if mode == 'v1' and case.get('load_model') is not None:
+        _fail('v1 contract must not declare load_model')
+    if mode == 'v2':
+        for key in ('ray', 'convergence', 'optics'):
+            if key in case:
+                _fail('v2 fixed-traction contract must not declare %r' % key)
+        _require(case, 'load_model', 'case')
     deck = sc.parse_deck(source)
     base_step = _require(case, 'base_step', 'case')
     base = _check_base_deck(deck, case, base_step)
@@ -454,13 +571,19 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
     membrane_part = deck.instances[membrane_instance]['part']
     provenance = _provenance(deck.text)
     source_digest = sha256_file(source)
-    ray_raw = _require(case, 'ray', 'case')
-    if not isinstance(ray_raw, (list, tuple)) or len(ray_raw) != 3:
-        _fail('case ray must have three components')
-    ray = [_finite(value, 'case ray') for value in ray_raw]
-    ray_norm = math.sqrt(sum(value * value for value in ray))
-    if not math.isclose(ray_norm, 1.0, abs_tol=1e-12):
-        _fail('case ray must be a unit vector')
+    ray = None
+    convergence = None
+    traction = None
+    if mode == 'v1':
+        ray_raw = _require(case, 'ray', 'case')
+        if not isinstance(ray_raw, (list, tuple)) or len(ray_raw) != 3:
+            _fail('case ray must have three components')
+        ray = [_finite(value, 'case ray') for value in ray_raw]
+        ray_norm = math.sqrt(sum(value * value for value in ray))
+        if not math.isclose(ray_norm, 1.0, abs_tol=1e-12):
+            _fail('case ray must be a unit vector')
+    else:
+        traction = _validate_traction(case, deck, membrane_instance, membrane_part)
     geometry_info = None
     if case.get('base_geometry'):
         geometry_path = Path(case['base_geometry'])
@@ -581,8 +704,8 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
         }
 
     stages = _validate_stage_graph(
-        [_validate_stage(raw, index, end_by_id) for index, raw in
-         enumerate(_require(case, 'stages', 'case'))])
+        [_validate_stage(raw, index, end_by_id, mode) for index, raw in
+         enumerate(_require(case, 'stages', 'case'))], mode)
 
     initial_policy = _require(case, 'initial_stress', 'case')
     policy = initial_policy.get('policy') if isinstance(initial_policy, dict) else None
@@ -605,15 +728,16 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
 
     screening = _validate_screening(_require(case, 'screening', 'case'))
     budget = _validate_budget(_require(case, 'submission_budget', 'case'))
-    convergence = _validate_convergence(case.get('convergence', {
-        'r_load_max': 1e-6, 'shape_relative_max': 1e-3,
-        'shape_resolution_m': 1e-12, 'consecutive': 2, 'max_trials': 6,
-    }))
+    if mode == 'v1':
+        convergence = _validate_convergence(case.get('convergence', {
+            'r_load_max': 1e-6, 'shape_relative_max': 1e-3,
+            'shape_resolution_m': 1e-12, 'consecutive': 2, 'max_trials': 6,
+        }))
     base_contract_info = _source_contract_check(
         base_contract, base_contract_path, provenance, ends, membrane_instance)
 
     payload = {
-        'schema': SCHEMA,
+        'schema': schema,
         'support_model': SUPPORT_MODEL,
         'case': _require(case, 'case', 'case'),
         'source': {'path': str(source), 'sha256': source_digest,
@@ -626,14 +750,9 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
         'base_step': {'name': base_step,
                       'static': next((deck.lines[b.keyword_line - 1]
                                       for b in deck.blocks if b.name == 'static'), None)},
-        'ray': ray,
-        'optics': {'P_N_per_m2': kernel.P_SRP,
-                   'absorptivity': kernel.ABSORPTIVITY,
-                   'reflectivity': kernel.REFLECTIVITY},
         'base_geometry': geometry_info,
         'anchors': anchors,
         'edge_nodes': edge_nodes,
-        'convergence': convergence,
         'ends': ends,
         'stages': stages,
         'initial_stress': {
@@ -673,11 +792,105 @@ def build_contract(source: Path, case: dict, base_contract: Optional[dict] = Non
             'native_submission_unapproved': True,
         },
     }
+    if mode == 'v1':
+        payload['ray'] = ray
+        payload['optics'] = {'P_N_per_m2': kernel.P_SRP,
+                             'absorptivity': kernel.ABSORPTIVITY,
+                             'reflectivity': kernel.REFLECTIVITY}
+        payload['convergence'] = convergence
+    else:
+        payload['load_model'] = traction['load_model']
+        payload['traction'] = traction
+        payload['guards'].update({
+            'srp_fields_absent': True,
+            'external_iteration_not_required': True,
+            'surface_frozen': True,
+        })
     payload['contract_sha256'] = sc.canonical_sha256(payload)
     return payload
 
 
+def _validate_contract_v2(contract: dict) -> dict:
+    if contract.get('support_model') != SUPPORT_MODEL:
+        _fail('unexpected support model')
+    if contract.get('load_model') != LOAD_MODEL_FIXED_TRACTION:
+        _fail('unexpected v2 load model')
+    for key in ('ray', 'convergence', 'optics'):
+        if key in contract:
+            _fail('v2 contract must not contain %r' % key)
+    traction = contract.get('traction')
+    if not isinstance(traction, dict):
+        _fail('v2 contract lacks traction')
+    if traction.get('load_model') != LOAD_MODEL_FIXED_TRACTION:
+        _fail('traction load_model differs')
+    magnitude = _finite(traction.get('magnitude_Pa'), 'traction.magnitude_Pa')
+    if magnitude <= 0.0:
+        _fail('traction magnitude must be positive')
+    direction = np.asarray(traction.get('direction_global'), dtype=float)
+    if direction.shape != (3,) or not math.isclose(
+            float(np.linalg.norm(direction)), 1.0, rel_tol=0.0, abs_tol=1e-12):
+        _fail('traction direction must be a unit vector')
+    if traction.get('follower') is not False or traction.get('constant_resultant') is not False:
+        _fail('traction must be non-follower with constant_resultant=false')
+    if traction.get('area_basis') != 'current' or traction.get('coordinate_system') != 'global':
+        _fail('traction must use current area in global coordinates')
+    if traction.get('distribution') != 'uniform':
+        _fail('traction distribution must be uniform')
+    origin = np.asarray(traction.get('reference_point_global'), dtype=float)
+    if origin.shape != (3,) or not np.all(np.isfinite(origin)):
+        _fail('traction reference_point_global must be finite')
+    surface = traction.get('surface')
+    if not isinstance(surface, dict):
+        _fail('traction lacks surface')
+    stored_digest = surface.get('digest')
+    payload = {key: value for key, value in surface.items() if key != 'digest'}
+    if stored_digest != sc.canonical_sha256(payload):
+        _fail('traction surface digest mismatch')
+    labels = surface.get('element_labels')
+    if not isinstance(labels, list) or not labels:
+        _fail('traction surface membership is empty')
+    if len(labels) != len(set(int(v) for v in labels)):
+        _fail('traction surface membership has duplicates')
+    if int(surface.get('element_count', -1)) != len(labels):
+        _fail('traction surface element_count differs')
+    if surface.get('side') not in ('SPOS', 'SNEG'):
+        _fail('traction surface side must be SPOS or SNEG')
+    if not surface.get('name') or not surface.get('elset_name'):
+        _fail('traction surface name/elset are empty')
+    _validate_screening(contract.get('screening', {}))
+    _validate_budget(contract.get('submission_budget', {}))
+    anchors = contract.get('anchors', {})
+    if not isinstance(anchors, dict) or not anchors:
+        _fail('contract has no anchor coverage')
+    if not isinstance(contract.get('edge_nodes'), list):
+        _fail('contract has no edge-node diagnostic set')
+    ends = contract.get('ends', [])
+    if not isinstance(ends, list) or not ends:
+        _fail('contract has no ends')
+    for end in ends:
+        if end.get('end_set') not in anchors:
+            _fail('end %r is missing from anchor coverage' % end.get('id'))
+    end_by_id = {end['id']: end for end in ends}
+    stages = _validate_stage_graph(
+        [_validate_stage(stage, index, end_by_id, 'v2')
+         for index, stage in enumerate(contract.get('stages', []))], 'v2')
+    if [stage['id'] for stage in stages] != [stage['id'] for stage in contract['stages']]:
+        _fail('contract stages are not normalised')
+    if contract.get('native_submission_approved') is not False:
+        _fail('preparation contract must not grant native approval')
+    screening = _validate_screening(contract.get('screening', {}))
+    if contract.get('guards', {}).get('screening_unapproved') != (not screening['approved']):
+        _fail('screening guard is inconsistent with the screening flag')
+    payload = dict(contract)
+    digest = payload.pop('contract_sha256', None)
+    if digest != sc.canonical_sha256(payload):
+        _fail('contract digest mismatch')
+    return contract
+
+
 def validate_contract(contract: dict) -> dict:
+    if contract.get('schema') == SCHEMA_V2:
+        return _validate_contract_v2(contract)
     if contract.get('schema') != SCHEMA:
         _fail('unexpected contract schema')
     if contract.get('support_model') != SUPPORT_MODEL:
@@ -773,6 +986,8 @@ def _expected_steps(contract: dict, stage_id: str) -> List[str]:
 
 def validate_stage_deck(path: Path, contract: dict, stage_id: str) -> dict:
     validate_contract(contract)
+    if contract.get('schema') == SCHEMA_V2:
+        return _validate_stage_deck_v2(path, contract, stage_id)
     path = Path(path)
     deck = sc.parse_deck(path)
     source = sc.parse_deck(Path(contract['source']['path']))
@@ -891,6 +1106,239 @@ def validate_stage_deck(path: Path, contract: dict, stage_id: str) -> dict:
             'transforms_ok': True,
             'boundaries_ok': True,
             'cload_op_new': True,
+            'initial_stress_ok': True,
+            'constraints_unchanged': True,
+        },
+    }
+
+
+def _surface_block_map(deck: sc.Deck) -> dict:
+    result = {}
+    for block in deck.blocks:
+        if block.name != 'surface':
+            continue
+        name = block.params.get('name')
+        rows = []
+        for line_no, text in block.data():
+            tokens = [token.strip() for token in text.split(',')]
+            rows.append({'set': tokens[0] if tokens else '',
+                         'side': tokens[1].upper() if len(tokens) > 1 and tokens[1] else None,
+                         'line': line_no})
+        result[name] = {'type': str(block.params.get('type', '')).upper(),
+                        'rows': rows, 'keyword_line': block.keyword_line}
+    return result
+
+
+def _step_load_blocks(deck: sc.Deck, step_name: str) -> list:
+    inside = False
+    blocks = []
+    for block in deck.blocks:
+        if block.name == 'step' and block.params.get('name') == step_name:
+            inside = True
+            continue
+        if block.name == 'end step' and inside:
+            break
+        if inside and block.name in ('cload', 'dsload', 'dload'):
+            blocks.append(block)
+    return blocks
+
+
+def _step_block(deck: sc.Deck, step_name: str) -> sc.Block:
+    matches = [block for block in deck.blocks
+               if block.name == 'step' and block.params.get('name') == step_name]
+    if len(matches) != 1:
+        _fail('expected exactly one *Step named %r' % step_name)
+    return matches[0]
+
+
+def _validate_stage_deck_v2(path: Path, contract: dict, stage_id: str) -> dict:
+    path = Path(path)
+    deck = sc.parse_deck(path)
+    source = sc.parse_deck(Path(contract['source']['path']))
+    expected_steps = _expected_steps(contract, stage_id)
+    if deck.steps != expected_steps:
+        _fail('stage %s step list %r != expected %r'
+              % (stage_id, deck.steps, expected_steps))
+    if any(record.op == 'new' for record in deck.boundaries):
+        _fail('stage %s contains *Boundary, OP=NEW' % stage_id)
+    if deck.amplitudes:
+        _fail('stage %s contains *Amplitude' % stage_id)
+    if deck.restart_read:
+        _fail('stage %s contains *Restart, read' % stage_id)
+    if deck.spring_blocks:
+        _fail('stage %s contains *Spring/*Dashpot' % stage_id)
+    if deck.unexpected_constraints:
+        _fail('stage %s contains unexpected constraints' % stage_id)
+
+    traction = contract['traction']
+    surface = traction['surface']
+    surface_name = surface['name']
+    elset_name = surface['elset_name']
+    side = surface['side']
+    surfaces = _surface_block_map(deck)
+    if surface_name not in surfaces:
+        _fail('stage %s lacks the load surface %r' % (stage_id, surface_name))
+    entry = surfaces[surface_name]
+    if entry['type'] != 'ELEMENT':
+        _fail('load surface %r must be type=ELEMENT' % surface_name)
+    if len(entry['rows']) != 1:
+        _fail('load surface %r must contain exactly one face row' % surface_name)
+    row = entry['rows'][0]
+    if row['set'] != elset_name or row['side'] != side:
+        _fail('load surface %r row must be %r, %s' % (surface_name, elset_name, side))
+    if surface_name in _surface_block_map(source):
+        _fail('source deck already contains the load surface')
+    assembly = deck.assembly_elsets.get(elset_name)
+    if assembly is None or assembly.get('instance') != surface['instance']:
+        _fail('load elset %r is missing or not on the membrane instance' % elset_name)
+    if sorted(int(v) for v in assembly['labels']) != surface['element_labels']:
+        _fail('load elset membership differs from the contract')
+    if elset_name in source.assembly_elsets:
+        _fail('source deck already contains the load elset')
+    membrane_part = deck.parts[contract['membrane']['part']]
+    membrane_labels = sorted(int(label) for label, _, _ in membrane_part['elements'])
+    if membrane_labels != surface['element_labels']:
+        _fail('load surface does not cover every membrane element exactly once')
+
+    base_step = contract['base_step']['name']
+    for step_name in expected_steps:
+        blocks = _step_load_blocks(deck, step_name)
+        if step_name == base_step:
+            if blocks:
+                _fail('base step must not contain distributed loads')
+        elif step_name == 'Step-ACT-P':
+            if blocks:
+                _fail('ACT-P must not contain distributed loads')
+        elif step_name == 'Step-ACT-N':
+            dsloads = [block for block in blocks if block.name == 'dsload']
+            others = [block for block in blocks if block.name not in ('dsload',)]
+            if len(dsloads) != 1 or others:
+                _fail('ACT-N must contain exactly one *DSLOAD and no other load blocks')
+            block = dsloads[0]
+            if str(block.params.get('op', '')).lower() != 'mod':
+                _fail('ACT-N *DSLOAD must use OP=MOD')
+            if str(block.params.get('follower', '')).lower() not in ('no', 'false', '0'):
+                _fail('ACT-N *DSLOAD must use FOLLOWER=NO')
+            if str(block.params.get('constant resultant', '')).lower() not in ('no', 'false', '0'):
+                _fail('ACT-N *DSLOAD must use CONSTANT RESULTANT=NO')
+            rows = block.data()
+            if len(rows) != 1:
+                _fail('ACT-N *DSLOAD must have exactly one data row')
+            tokens = [token.strip() for token in rows[0][1].split(',')]
+            if len(tokens) < 6:
+                _fail('ACT-N *DSLOAD data row is incomplete')
+            if tokens[0] != surface_name or tokens[1].upper() != 'TRVEC':
+                _fail('ACT-N *DSLOAD must use TRVEC on the frozen surface')
+            try:
+                q = float(tokens[2])
+                direction = np.asarray([float(v) for v in tokens[3:6]], dtype=float)
+            except (TypeError, ValueError):
+                _fail('ACT-N *DSLOAD has non-numeric magnitude/direction')
+            if not math.isclose(q, traction['magnitude_Pa'], rel_tol=0.0, abs_tol=1e-15):
+                _fail('ACT-N *DSLOAD magnitude differs from the contract')
+            if not np.allclose(direction, traction['direction_global'], atol=1e-12):
+                _fail('ACT-N *DSLOAD direction differs from the contract')
+            step_block = _step_block(deck, step_name)
+            if str(step_block.params.get('amplitude', '')).lower() != 'ramp':
+                _fail('ACT-N *Step must declare AMPLITUDE=RAMP')
+        else:
+            if blocks:
+                _fail('%s must inherit the ACT-N load without redefining/removing it'
+                      % step_name)
+
+    transforms = _transform_map(deck)
+    for end in contract['ends']:
+        expected = end['local_frame']
+        if end['end_set'] not in transforms:
+            _fail('stage %s lacks *Transform for %s' % (stage_id, end['end_set']))
+        actual = transforms[end['end_set']]
+        if not np.allclose(actual['x'], expected['x'], atol=1e-9):
+            _fail('stage %s transform X differs for %s' % (stage_id, end['end_set']))
+        if not np.allclose(actual['y'], expected['y'], atol=1e-9):
+            _fail('stage %s transform Y differs for %s' % (stage_id, end['end_set']))
+    extra = set(transforms) - {end['end_set'] for end in contract['ends']}
+    if extra:
+        _fail('stage %s has unexpected transforms %s' % (stage_id, sorted(extra)))
+
+    totals = effective_totals(contract, stage_id)
+    stage = next(item for item in contract['stages'] if item['id'] == stage_id)
+    ledger = _ledger_map(deck)
+    for end in contract['ends']:
+        key = (end['instance'], end['node_label'], 1)
+        entry = ledger.get(key)
+        if entry is None:
+            _fail('stage %s lacks boundary value for %s/%d/1'
+                  % (stage_id, end['instance'], end['node_label']))
+        if not math.isclose(float(entry['value']), totals[end['id']], abs_tol=1e-12):
+            _fail('stage %s total for %s is %r, expected %r'
+                  % (stage_id, end['id'], entry['value'], totals[end['id']]))
+        for dof in range(2, 7):
+            other = ledger.get((end['instance'], end['node_label'], dof))
+            if other is None or abs(float(other['value'])) > 1e-15:
+                _fail('stage %s end %s DOF %d is not fixed at zero'
+                      % (stage_id, end['id'], dof))
+    changed = set(changed_ends(contract, stage_id))
+    inherited_nonzero = {(end['instance'], end['node_label'], 1)
+                         for end in contract['ends']
+                         if not math.isclose(totals[end['id']], 0.0, abs_tol=1e-15)}
+    source_ledger = _ledger_map(source)
+    for key, entry in source_ledger.items():
+        actual = ledger.get(key)
+        if actual is None:
+            _fail('stage %s lost base boundary %r' % (stage_id, key))
+        if key in inherited_nonzero:
+            continue
+        if not math.isclose(float(actual['value']), float(entry['value']), abs_tol=1e-15):
+            _fail('stage %s changed non-actuated boundary %r' % (stage_id, key))
+    allowed_new = {(end['instance'], end['node_label'], dof)
+                   for end in contract['ends'] for dof in range(1, 7)}
+    for key in ledger:
+        if key not in source_ledger and key not in allowed_new:
+            _fail('stage %s introduced an unexpected boundary key %r' % (stage_id, key))
+
+    step_records = [record for record in deck.boundaries
+                    if record.scope == stage['step_name']]
+    for end in contract['ends']:
+        has_record = any(any(row.target == end['end_set'] and row.dof1 <= 1 <= row.dof2
+                             for row in record.rows) for record in step_records)
+        if end['id'] in changed and not has_record:
+            _fail('stage %s lacks a step boundary row for %s' % (stage_id, end['id']))
+        if end['id'] not in changed and has_record:
+            _fail('stage %s changed inherited end %s' % (stage_id, end['id']))
+
+    removed_texts = {row['text'] for row in contract['initial_stress']['removed_rows']}
+    retained_texts = {row['text'] for row in contract['initial_stress']['retained_rows']}
+    stage_texts = {row['text'] for row in initial_stress_rows(deck)}
+    if removed_texts & stage_texts:
+        _fail('stage %s retains a removed cable initial-stress row' % stage_id)
+    if not retained_texts <= stage_texts:
+        _fail('stage %s lost a retained initial-stress row' % stage_id)
+
+    stage_signature = _constraint_signature(deck)
+    stage_signature['surfaces'] = {key: value for key, value in
+                                   stage_signature['surfaces'].items()
+                                   if key != surface_name}
+    if stage_signature != _constraint_signature(source):
+        _fail('stage %s changed coupling/tie/surface membership' % stage_id)
+
+    return {
+        'schema': STAGE_SCHEMA,
+        'stage': stage_id,
+        'steps': deck.steps,
+        'load_model': traction['load_model'],
+        'surface': surface,
+        'effective_totals_m': {key: float(value) for key, value in totals.items()},
+        'changed_ends': sorted(changed),
+        'dsload_steps': ['Step-ACT-N'] if 'Step-ACT-N' in expected_steps else [],
+        'transforms': sorted(transforms),
+        'initial_stress_rows': len(stage_texts),
+        'guards': {
+            'step_chain_ok': True,
+            'surface_ok': True,
+            'dsload_ok': True,
+            'no_srp_cload': True,
+            'transforms_ok': True,
+            'boundaries_ok': True,
             'initial_stress_ok': True,
             'constraints_unchanged': True,
         },
