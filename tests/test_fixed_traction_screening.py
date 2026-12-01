@@ -124,6 +124,24 @@ def test_traction_result_is_passed_to_screening(tmp_path):
     assert result['traction']['load_model'] == fst.LOAD_MODEL
 
 
+def test_unusable_quadrature_blocks_screening(tmp_path):
+    contract, out = _prepared(tmp_path)
+    applied = {
+        'force_N': [0.0, 0.0, -contract['traction']['magnitude_Pa']],
+        'moment_Nm': [0.0, 0.0, 0.0],
+        'status': 'quadrature-mismatch',
+        'screening_usable': False,
+        'quadrature': {'area_relative_delta': 1e-3, 'usable': False},
+        'load_model': fst.LOAD_MODEL,
+    }
+    result = pilot.pilot_screening(contract, 'ACT-N', out / 'ACT-N.inp',
+                                   tmp_path / 'unused.npz', tmp_path / 'unused.json',
+                                   out / 'ACT-N-prepare.json', applied=applied)
+    assert result['status'] == 'unavailable'
+    assert result['mechanical_screen_passed'] is False
+    assert 'quadrature' in result['reason']
+
+
 def test_missing_traction_result_is_unavailable_not_zero(tmp_path):
     contract, out = _prepared(tmp_path)
     state, meta = _state(tmp_path, contract, 'ACT-N')
@@ -161,7 +179,7 @@ def test_runner_default_v2_screening_end_to_end(tmp_path):
                         extractor=lambda job, deck, step: (p_state, p_meta),
                         dry_run=False, approved=True,
                         approval_token=contract['contract_sha256'])
-    assert p['status'] == 'completed', p
+    assert p['status'] == 'completed', p['receipt']['screening']
     n = pilot.run_stage(contract_path, 'ACT-N', out, geometry=geometry,
                         parent_state=out / 'ACT-P-state.npz',
                         parent_receipt=out / 'ACT-P-receipt.json',

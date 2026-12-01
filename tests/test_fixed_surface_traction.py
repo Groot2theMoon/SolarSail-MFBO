@@ -74,6 +74,15 @@ def test_curved_midside_node_changes_current_area_and_quadrature():
     assert result['quadrature']['area_relative_delta'] > 0.0
 
 
+def test_quadrature_mismatch_marks_result_unusable_for_screening():
+    nodes, elements = _square(z_mid=0.5)
+    result = fst.evaluate(nodes, elements, [1], 1.0, [0.0, 0.0, -1.0])
+    assert result['status'] == 'quadrature-mismatch'
+    assert result['screening_usable'] is False
+    assert result['quadrature']['usable'] is False
+    assert result['quadrature']['area_relative_delta'] > fst.QUADRATURE_RELATIVE_TOLERANCE
+
+
 def test_non_unit_direction_and_zero_magnitude_are_rejected():
     nodes, elements = _square()
     with pytest.raises(fst.TractionError, match='unit vector'):

@@ -154,6 +154,97 @@ def test_v2_does_not_call_srp_load_or_rload(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
+def test_traction_uses_the_current_stage_state(tmp_path):
+    contract_path, contract = _contract_path(tmp_path)
+    geometry = _geometry(tmp_path)
+    submit, _ = _submitter(tmp_path)
+    out = tmp_path / 'out'
+    pilot.run_stage(contract_path, 'ACT-P', out, source=FIXTURE,
+                    submitter=submit, extractor=_extractor(tmp_path),
+                    screening_fn=_screen_pass, dry_run=False, approved=True,
+                    approval_token=contract['contract_sha256'])
+    labels = _labels()
+    deck = sc.parse_deck(FIXTURE)
+    coords = np.asarray([deck.instance_point('MEMBRANE-1', int(v)) for v in labels])
+    coords[:, :2] *= 2.0
+    state = tmp_path / 'area4.npz'
+    np.savez_compressed(
+        state,
+        **{'labels__MEMBRANE-1': labels,
+           'terminal__Step-ACT-N__MEMBRANE-1__U': np.zeros((len(labels), 3)),
+           'terminal__Step-ACT-N__MEMBRANE-1__COORD': coords})
+    meta = tmp_path / 'area4.json'
+    meta.write_text(json.dumps({'step': 'Step-ACT-N'}), encoding='utf-8')
+    n = pilot.run_stage(contract_path, 'ACT-N', out, geometry=geometry,
+                        parent_state=out / 'ACT-P-state.npz',
+                        parent_receipt=out / 'ACT-P-receipt.json',
+                        submitter=submit,
+                        extractor=lambda job, deck_path, step: (state, meta),
+                        screening_fn=_screen_pass, dry_run=False, approved=True,
+                        approval_token=contract['contract_sha256'])
+    assert n['status'] == 'completed', n
+    receipt = n['receipt']
+    assert receipt['current_area_m2'] == pytest.approx(4.0)
+    assert receipt['traction']['force_N'] == pytest.approx(
+        [0.0, 0.0, -4.0 * contract['traction']['magnitude_Pa']])
+    assert receipt['traction']['state_sha256'] == receipt['state_sha256']
+    assert receipt['traction']['step'] == 'Step-ACT-N'
+
+
+def test_traction_result_must_match_the_terminal_state(tmp_path, monkeypatch):
+    contract_path, contract = _contract_path(tmp_path)
+    geometry = _geometry(tmp_path)
+    submit, _ = _submitter(tmp_path)
+    out = tmp_path / 'out'
+    pilot.run_stage(contract_path, 'ACT-P', out, source=FIXTURE,
+                    submitter=submit, extractor=_extractor(tmp_path),
+                    screening_fn=_screen_pass, dry_run=False, approved=True,
+                    approval_token=contract['contract_sha256'])
+    real = fst.evaluate_state
+
+    def wrong_step(*args, **kwargs):
+        result = real(*args, **kwargs)
+        result['step'] = 'Step-ACT-P'
+        return result
+
+    monkeypatch.setattr(pilot.fst, 'evaluate_state', wrong_step)
+    n = pilot.run_stage(contract_path, 'ACT-N', out, geometry=geometry,
+                        parent_state=out / 'ACT-P-state.npz',
+                        parent_receipt=out / 'ACT-P-receipt.json',
+                        submitter=submit, extractor=_extractor(tmp_path),
+                        dry_run=False, approved=True,
+                        approval_token=contract['contract_sha256'])
+    assert n['status'] == 'mechanical-screen-unavailable', n
+    assert 'does not match' in n['receipt']['traction_error']
+
+
+def test_missing_geometry_blocks_followup(tmp_path):
+    contract_path, contract = _contract_path(tmp_path)
+    submit, _ = _submitter(tmp_path)
+    extractor = _extractor(tmp_path)
+    out = tmp_path / 'out'
+    p = pilot.run_stage(contract_path, 'ACT-P', out, source=FIXTURE,
+                        submitter=submit, extractor=extractor,
+                        screening_fn=_screen_pass, dry_run=False, approved=True,
+                        approval_token=contract['contract_sha256'])
+    assert p['status'] == 'completed', p
+    n = pilot.run_stage(contract_path, 'ACT-N', out,
+                        parent_state=out / 'ACT-P-state.npz',
+                        parent_receipt=out / 'ACT-P-receipt.json',
+                        submitter=submit, extractor=extractor,
+                        dry_run=False, approved=True,
+                        approval_token=contract['contract_sha256'])
+    assert n['status'] == 'mechanical-screen-unavailable', n
+    assert n['receipt']['eligible_for_followup'] is False
+    with pytest.raises(pilot.StateReceiptError, match='not eligible'):
+        pilot.run_stage(contract_path, 'ACT-H', out,
+                        parent_state=out / 'ACT-N-state.npz',
+                        parent_receipt=out / 'ACT-N-receipt.json',
+                        submitter=submit, extractor=extractor,
+                        screening_fn=_screen_pass, dry_run=False, approved=True,
+                        approval_token=contract['contract_sha256'])
+
+
 def test_v2_failed_launcher_is_not_retried(tmp_path):
     contract_path, contract = _contract_path(tmp_path)
     submit, calls = _submitter(tmp_path, fail=True)
@@ -164,6 +255,25 @@ def test_v2_failed_launcher_is_not_retried(tmp_path):
                              approval_token=contract['contract_sha256'])
     assert result['status'] == 'failed'
     assert len(calls) == 1
+
+
+def test_resume_revalidates_the_actual_deck_and_load_contract(tmp_path):
+    contract = cac.build_contract(FIXTURE, copy.deepcopy(CASE))
+    source = tmp_path / 'source.inp'
+    source.write_bytes(FIXTURE.read_bytes())
+    out = tmp_path / 'prepared'
+    import prepare_cable_actuation_case as prep
+    prep.prepare_all(source, contract, out, None)
+    deck = out / 'ACT-N.inp'
+    ledger = out / 'ACT-N-prepare.json'
+    pilot._check_prepare_ledger(ledger, deck, contract, 'ACT-N')
+    text = deck.read_text(encoding='utf-8').replace('follower=NO', 'follower=YES', 1)
+    deck.write_text(text, encoding='utf-8')
+    doc = json.loads(ledger.read_text(encoding='utf-8'))
+    doc['output']['sha256'] = pilot.sc.sha256_file(deck)
+    ledger.write_text(json.dumps(doc), encoding='utf-8')
+    with pytest.raises(cac.ActuationContractError, match='FOLLOWER'):
+        pilot._check_prepare_ledger(ledger, deck, contract, 'ACT-N')
 
 
 def test_v2_receipt_rejects_a_different_load_model(tmp_path):

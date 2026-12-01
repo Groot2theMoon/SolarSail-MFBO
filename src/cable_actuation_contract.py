@@ -1151,6 +1151,40 @@ def _step_block(deck: sc.Deck, step_name: str) -> sc.Block:
     return matches[0]
 
 
+def _effective_traction_load(deck: sc.Deck, through_step: str) -> dict:
+    if through_step not in deck.steps:
+        _fail('terminal step %r is absent' % through_step)
+    active = {}
+    for step_name in deck.steps[:deck.steps.index(through_step) + 1]:
+        for block in _step_load_blocks(deck, step_name):
+            if block.name in ('cload', 'dload'):
+                _fail('%s contains unsupported %s' % (step_name, block.name))
+            if block.name != 'dsload':
+                continue
+            op = str(block.params.get('op', 'mod')).lower()
+            if op == 'new':
+                active = {}
+            elif op != 'mod':
+                _fail('%s *DSLOAD uses unsupported OP=%s' % (step_name, op))
+            for line_no, text in block.data():
+                tokens = [token.strip() for token in text.split(',')]
+                if len(tokens) < 6:
+                    _fail('malformed *DSLOAD row at line %d' % line_no)
+                surface, load_type = tokens[0], tokens[1].upper()
+                if load_type != 'TRVEC':
+                    _fail('%s *DSLOAD uses %s, not TRVEC' % (step_name, load_type))
+                try:
+                    magnitude = float(tokens[2])
+                    direction = [float(v) for v in tokens[3:6]]
+                except (TypeError, ValueError):
+                    _fail('non-numeric *DSLOAD data at line %d' % line_no)
+                active[surface] = {'surface': surface, 'type': 'TRVEC',
+                                   'magnitude_Pa': magnitude,
+                                   'direction_global': direction,
+                                   'step_defined': step_name}
+    return active
+
+
 def _validate_stage_deck_v2(path: Path, contract: dict, stage_id: str) -> dict:
     path = Path(path)
     deck = sc.parse_deck(path)
@@ -1246,6 +1280,26 @@ def _validate_stage_deck_v2(path: Path, contract: dict, stage_id: str) -> dict:
                 _fail('%s must inherit the ACT-N load without redefining/removing it'
                       % step_name)
 
+    effective = _effective_traction_load(deck, expected_steps[-1])
+    if stage_id == 'ACT-P':
+        if effective:
+            _fail('ACT-P deck already has an effective traction load')
+        effective_report = None
+    else:
+        if set(effective) != {surface_name}:
+            _fail('terminal deck does not retain exactly the ACT-N traction load: %s'
+                  % sorted(effective))
+        entry = effective[surface_name]
+        if entry['type'] != 'TRVEC':
+            _fail('terminal traction load is not TRVEC')
+        if not math.isclose(float(entry['magnitude_Pa']), traction['magnitude_Pa'],
+                            rel_tol=0.0, abs_tol=1e-15):
+            _fail('terminal traction magnitude differs from the contract')
+        if not np.allclose(entry['direction_global'], traction['direction_global'],
+                           atol=1e-12):
+            _fail('terminal traction direction differs from the contract')
+        effective_report = entry
+
     transforms = _transform_map(deck)
     for end in contract['ends']:
         expected = end['local_frame']
@@ -1327,6 +1381,7 @@ def _validate_stage_deck_v2(path: Path, contract: dict, stage_id: str) -> dict:
         'steps': deck.steps,
         'load_model': traction['load_model'],
         'surface': surface,
+        'effective_load': effective_report,
         'effective_totals_m': {key: float(value) for key, value in totals.items()},
         'changed_ends': sorted(changed),
         'dsload_steps': ['Step-ACT-N'] if 'Step-ACT-N' in expected_steps else [],

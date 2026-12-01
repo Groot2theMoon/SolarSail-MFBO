@@ -25,6 +25,7 @@ from vendor import srp_load_kernel as kernel
 
 SCHEMA = 'fixed-direction-current-area-traction/v1'
 LOAD_MODEL = 'fixed_direction_current_area_v1'
+QUADRATURE_RELATIVE_TOLERANCE = 1e-4
 
 
 class TractionError(ValueError):
@@ -191,12 +192,18 @@ def evaluate(nodes: Dict[int, Sequence[float]], elements: Sequence[dict],
     main = _integrate(nodes_map, elements, q, direction, origin, 'main')
     check = _integrate(nodes_map, elements, q, direction, origin, 'check')
     area_delta = abs(main['area_m2'] - check['area_m2']) / max(main['area_m2'], 1e-30)
+    moment_norm = float(np.linalg.norm(check['moment_Nm']))
+    moment_floor = 1e-12 * max(q * check['area_m2'], 1.0)
     moment_delta = (float(np.linalg.norm(main['moment_Nm'] - check['moment_Nm']))
-                    / max(float(np.linalg.norm(check['moment_Nm'])), 1e-30))
+                    / moment_norm if moment_norm > moment_floor else None)
+    quadrature_ok = (area_delta <= QUADRATURE_RELATIVE_TOLERANCE
+                     and (moment_delta is None
+                          or moment_delta <= QUADRATURE_RELATIVE_TOLERANCE))
     return {
         'schema': SCHEMA,
         'load_model': LOAD_MODEL,
-        'status': 'ok',
+        'status': 'ok' if quadrature_ok else 'quadrature-mismatch',
+        'screening_usable': bool(quadrature_ok),
         'q_Pa': q,
         'direction_global': [float(v) for v in direction],
         'reference_point_global': [float(v) for v in origin],
@@ -210,9 +217,14 @@ def evaluate(nodes: Dict[int, Sequence[float]], elements: Sequence[dict],
             'main_area_m2': main['area_m2'], 'check_area_m2': check['area_m2'],
             'area_relative_delta': area_delta,
             'moment_relative_delta': moment_delta,
+            'relative_tolerance': QUADRATURE_RELATIVE_TOLERANCE,
+            'usable': bool(quadrature_ok),
+            'moment_floor_Nm': moment_floor,
             'rule_main': 'main', 'rule_check': 'check',
         },
-        'note': 'fixed-direction uniform traction integrated over the current surface',
+        'note': ('fixed-direction uniform traction integrated over the current surface; '
+                 'screening is blocked if main/check quadrature disagreement exceeds '
+                 'the frozen tolerance'),
     }
 
 

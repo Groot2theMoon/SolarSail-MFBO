@@ -310,6 +310,15 @@ def pilot_screening(contract: dict, stage_id: str, deck_path: Path,
                     'stage': stage_id,
                     'reason': 'traction result lacks force/moment',
                     'load_model': contract.get('load_model')}
+        if (stage_id != 'ACT-P'
+                and (applied.get('status') != 'ok'
+                     or applied.get('screening_usable') is False)):
+            return {'status': 'unavailable', 'mechanical_screen_passed': False,
+                    'stage': stage_id,
+                    'reason': 'current-area traction quadrature did not meet the frozen '
+                              'accuracy gate',
+                    'quadrature': applied.get('quadrature'),
+                    'load_model': contract.get('load_model')}
     else:
         if prepare_ledger_path is not None and Path(prepare_ledger_path).exists():
             loads = _load_json(Path(prepare_ledger_path)).get('loads')
@@ -359,10 +368,15 @@ def _check_prepare_ledger(ledger_path: Path, deck_path: Path, contract: dict,
         raise PilotError('prepare ledger stage differs')
     if doc.get('output', {}).get('sha256') != sc.sha256_file(deck_path):
         raise PilotError('prepare ledger output digest differs from the deck')
+    if contract.get('schema') == cac.SCHEMA_V2 and stage_id != 'ACT-P':
+        recorded_loads = doc.get('loads') or {}
+        if recorded_loads.get('load_model') != contract.get('load_model'):
+            raise PilotError('prepare ledger load model differs from the contract')
     if geometry is not None:
         recorded = doc.get('geometry') or {}
         if recorded.get('sha256') != sc.sha256_file(Path(geometry)):
             raise PilotError('prepare ledger geometry digest differs')
+    cac.validate_stage_deck(deck_path, contract, stage_id)
     return doc
 
 
@@ -524,6 +538,10 @@ def _execute_fixed_traction(contract, stage_id, deck_path, prepare_ledger_path,
             try:
                 traction = fst.evaluate_state(Path(geometry_path), state_path,
                                               contract, step)
+                if (traction.get('state_sha256') != sc.sha256_file(state_path)
+                        or traction.get('step') != step):
+                    raise fst.TractionError(
+                        'traction result does not match the terminal stage state')
                 applied = traction
             except Exception as exc:
                 traction_error = '%s: %s' % (type(exc).__name__, exc)

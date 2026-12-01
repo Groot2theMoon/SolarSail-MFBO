@@ -76,8 +76,16 @@ def test_v2_decks_insert_one_surface_and_dsload_only_in_act_n(tmp_path):
     assert _load_blocks(h, 'Step-ACT-H') == []
     assert _load_blocks(d, 'Step-ACT-D') == []
     assert _load_blocks(c, 'Step-ACT-C') == []
-    for stage in ('ACT-P', 'ACT-N', 'ACT-H', 'ACT-D', 'ACT-C'):
-        cac.validate_stage_deck(out / ('%s.inp' % stage), contract, stage)
+    reports = {stage: cac.validate_stage_deck(out / ('%s.inp' % stage), contract, stage)
+               for stage in ('ACT-P', 'ACT-N', 'ACT-H', 'ACT-D', 'ACT-C')}
+    assert reports['ACT-P']['effective_load'] is None
+    for stage in ('ACT-N', 'ACT-H', 'ACT-D', 'ACT-C'):
+        effective = reports[stage]['effective_load']
+        assert effective['surface'] == 'SAIL_LOAD_SURFACE'
+        assert effective['step_defined'] == 'Step-ACT-N'
+        assert effective['magnitude_Pa'] == pytest.approx(
+            contract['traction']['magnitude_Pa'])
+        assert effective['direction_global'] == pytest.approx([0.0, 0.0, -1.0])
 
 
 @pytest.mark.parametrize('old,new,match', [

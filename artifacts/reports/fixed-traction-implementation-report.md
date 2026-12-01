@@ -25,6 +25,7 @@
 - data: `<surface>, TRVEC, q, dx, dy, dz`
 - ACT-N `*Step`에 `amplitude=RAMP` 명시
 - ACT-N에만 DSLOAD를 한 번 정의하고 ACT-H/D/C는 재정의·제거 없이 상속
+- terminal step까지 `*DSLOAD` history를 재생해 effective load가 계약의 surface/TRVEC/q/direction과 정확히 일치하는지 검증합니다. ACT-P는 effective load가 없어야 합니다.
 - surface는 membrane instance의 모든 S8R5/STRI65 요소를 정확히 한 번 포함하는 단일 assembly elset/surface
 - source deck의 기존 surface/elset/DSLOAD/CLOAD/amplitude/transform/restart/spring과 충돌하면 거부
 - v2 contract에는 SRP ray, optical coefficient, external convergence field를 넣을 수 없음
@@ -44,6 +45,8 @@ M = integral[(x - O) cross (q * direction)] dA_current
 - signed projected area, 초기 평판 면적, EVOL/두께, corner-only 삼각분할로 대체하지 않습니다.
 - S8R5/STRI65 midside node를 포함한 shape function과 Jacobian을 사용합니다.
 - main/check quadrature를 모두 계산해 상대 차이를 기록합니다.
+- area 또는 moment의 상대 차이가 `QUADRATURE_RELATIVE_TOLERANCE=1e-4`를 넘으면 결과 status는 `quadrature-mismatch`, `screening_usable=false`가 되고 screening은 `unavailable`로 차단됩니다.
+- near-zero moment는 상대비 계산에서 제외하고 area gate를 유지합니다.
 - 누락 label, 중복 membership, 다른 instance 혼입, 퇴화 요소, 비단위 방향, 비양수 q는 오류입니다.
 - 결과는 후처리 검증용이며 CLOAD로 되돌려 외부 반복을 만들지 않습니다.
 
@@ -59,6 +62,8 @@ M = integral[(x - O) cross (q * direction)] dA_current
   - `srp_convergence: not_applicable`
 - v2 receipt는 `load_model`, traction 결과, 현재 면적, surface/state digest를 기록합니다.
 - 다른 load model receipt로 resume하면 거부합니다.
+- resume 시 prepare ledger의 output digest뿐 아니라 actual stage deck을 현재 계약으로 다시 검증하고, v2 load model 일치도 확인합니다.
+- traction 결과의 `state_sha256`과 `step`이 terminal state와 다르면 오류로 처리해 screening/follow-up을 차단합니다.
 - 형상/면적 자료가 없으면 zero fallback 대신 screening `unavailable`이며 follow-up 불가입니다.
 - 움직이는 anchor의 local-axis 처방 총값 검증은 유지합니다.
 - 형상 RMS는 ACT-N 기준 면적을 유지하고, 하중 적분은 각 상태의 현재 면적을 사용합니다. 두 값은 보고서에서 별도 필드로 표시합니다.
@@ -67,7 +72,7 @@ M = integral[(x - O) cross (q * direction)] dA_current
 
 ```text
 python -m pytest tests/ -q
-138 passed
+144 passed
 ```
 
 - 기존 v1/SRP 회귀와 legacy fixed-anchor 테스트를 포함한 전체 suite입니다.
@@ -78,7 +83,12 @@ python -m pytest tests/ -q
   - surface/elset 누락·중복·멤버십 불일치 거부
   - SRP field가 v2 계약에 들어오면 거부
   - 다른 load model receipt resume 거부
+  - resume 시 변조된 stage deck 재검증 실패
   - traction state/면적 누락 시 unavailable
+  - quadrature 불일치 결과의 screening 차단
+  - terminal state와 다른 traction state/step 거부
+  - ACT-H/D/C의 effective inherited load 검증
+  - geometry 없는 단계의 ineligible receipt가 follow-up을 차단
   - v2에서 SRP load/r_load 호출 시 테스트 실패
 - integrator 기하 단위시험:
   - 단위 정사각형 q=1, -Z → `[0,0,-1] N`
