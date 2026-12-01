@@ -14,6 +14,10 @@
     "follower": false,
     "constant_resultant": false,
     "coordinate_system": "global",
+    "quadrature": {
+      "relative_tolerance": 1e-4,
+      "moment_scale": "force_times_length"
+    },
     "surface_name": "SAIL_LOAD_SURFACE",
     "surface_elset_name": "SAIL_LOAD_ELSET",
     "surface_side": "SPOS",

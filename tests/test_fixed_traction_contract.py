@@ -26,6 +26,8 @@ def test_v2_contract_freezes_traction_and_stage_policies():
     assert traction['reference_point_global'] == pytest.approx([0.0, 0.0, 0.0])
     assert traction['follower'] is False
     assert traction['constant_resultant'] is False
+    assert traction['quadrature'] == {'relative_tolerance': 1e-4,
+                                      'moment_scale': 'force_times_length'}
     assert traction['surface']['element_labels'] == [1]
     assert traction['surface']['side'] == 'SPOS'
     stages = {stage['id']: stage for stage in contract['stages']}
@@ -43,6 +45,17 @@ def test_v2_rejects_srp_fields():
         case[key] = value
         with pytest.raises(cac.ActuationContractError, match='must not declare'):
             _build(case)
+
+
+def test_v2_rejects_invalid_quadrature_contract():
+    case = copy.deepcopy(CASE)
+    case['traction']['quadrature'] = {'relative_tolerance': 0.0}
+    with pytest.raises(cac.ActuationContractError, match='relative_tolerance'):
+        _build(case)
+    case = copy.deepcopy(CASE)
+    case['traction']['quadrature'] = {'moment_scale': 'area'}
+    with pytest.raises(cac.ActuationContractError, match='moment_scale'):
+        _build(case)
 
 
 def test_v2_rejects_non_unit_direction():

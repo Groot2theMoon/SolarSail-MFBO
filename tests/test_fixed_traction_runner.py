@@ -6,6 +6,7 @@ import pytest
 
 import cable_actuation_contract as cac
 import fixed_surface_traction as fst
+import prepare_cable_actuation_case as prep
 import run_cable_actuation_pilot as pilot
 import support_contract as sc
 from conftest import FIXTURES
@@ -63,6 +64,8 @@ def _submitter(tmp_path, fail=False):
 
 def _extractor(tmp_path):
     labels = _labels()
+    deck = sc.parse_deck(FIXTURE)
+    coords = np.asarray([deck.instance_point('MEMBRANE-1', int(v)) for v in labels])
 
     def extract(job, deck, step):
         state = tmp_path / 'extracted' / (job + '.npz')
@@ -70,7 +73,8 @@ def _extractor(tmp_path):
         np.savez_compressed(
             state,
             **{'labels__MEMBRANE-1': labels,
-               'terminal__%s__MEMBRANE-1__U' % step: np.zeros((len(labels), 3))})
+               'terminal__%s__MEMBRANE-1__U' % step: np.zeros((len(labels), 3)),
+               'terminal__%s__MEMBRANE-1__COORD' % step: coords})
         meta = tmp_path / 'extracted' / (job + '.json')
         meta.write_text(json.dumps({'step': step}), encoding='utf-8')
         return state, meta
@@ -257,12 +261,56 @@ def test_v2_failed_launcher_is_not_retried(tmp_path):
     assert len(calls) == 1
 
 
+def test_geometry_hash_mismatch_blocks_before_submission(tmp_path):
+    geometry = _geometry(tmp_path)
+    case = copy.deepcopy(CASE)
+    case['base_geometry'] = str(geometry)
+    contract = cac.build_contract(FIXTURE, case)
+    contract_path = tmp_path / 'contract-with-geometry.json'
+    cac.write_json(contract_path, contract)
+    submit, calls = _submitter(tmp_path)
+    out = tmp_path / 'out'
+    p = pilot.run_stage(contract_path, 'ACT-P', out, source=FIXTURE,
+                        submitter=submit, extractor=_extractor(tmp_path),
+                        screening_fn=_screen_pass, dry_run=False, approved=True,
+                        approval_token=contract['contract_sha256'])
+    assert p['status'] == 'completed', p
+    assert len(calls) == 1
+    z = np.load(geometry)
+    payload = {key: z[key] for key in z.files}
+    coords = np.asarray(payload['node_xyz_m'], dtype=float).copy()
+    coords[:, 0] *= 2.0
+    payload['node_xyz_m'] = coords
+    altered = tmp_path / 'altered-geometry.npz'
+    np.savez_compressed(altered, **payload)
+    with pytest.raises(pilot.PilotError, match='frozen base_geometry'):
+        pilot.run_stage(contract_path, 'ACT-N', out, geometry=altered,
+                        parent_state=out / 'ACT-P-state.npz',
+                        parent_receipt=out / 'ACT-P-receipt.json',
+                        submitter=submit, extractor=_extractor(tmp_path),
+                        dry_run=True)
+    assert len(calls) == 1
+
+
+def test_geometry_connectivity_mismatch_is_rejected(tmp_path):
+    geometry = _geometry(tmp_path)
+    _, contract = _contract_path(tmp_path)
+    z = np.load(geometry)
+    payload = {key: z[key] for key in z.files}
+    conn = np.asarray(payload['connectivity_S8R5'], dtype=np.int64).copy()
+    conn[0, 1], conn[0, 3] = conn[0, 3], conn[0, 1]
+    payload['connectivity_S8R5'] = conn
+    altered = tmp_path / 'altered-connectivity.npz'
+    np.savez_compressed(altered, **payload)
+    with pytest.raises(prep.PrepareError, match='connectivity differs'):
+        prep.validate_geometry_identity(altered, contract, FIXTURE)
+
+
 def test_resume_revalidates_the_actual_deck_and_load_contract(tmp_path):
     contract = cac.build_contract(FIXTURE, copy.deepcopy(CASE))
     source = tmp_path / 'source.inp'
     source.write_bytes(FIXTURE.read_bytes())
     out = tmp_path / 'prepared'
-    import prepare_cable_actuation_case as prep
     prep.prepare_all(source, contract, out, None)
     deck = out / 'ACT-N.inp'
     ledger = out / 'ACT-N-prepare.json'

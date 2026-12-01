@@ -60,6 +60,8 @@ def _state(tmp_path, contract, stage='ACT-N'):
     payload = {
         'labels__MEMBRANE-1': np.asarray(membrane, dtype=np.int64),
         'terminal__%s__MEMBRANE-1__U' % step: np.zeros((len(membrane), 3)),
+        'terminal__%s__MEMBRANE-1__COORD' % step: np.asarray(
+            [deck.instance_point('MEMBRANE-1', int(label)) for label in membrane]),
     }
     totals = cac.effective_totals(contract, stage)
     for target, anchor in contract['anchors'].items():

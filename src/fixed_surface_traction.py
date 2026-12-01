@@ -163,7 +163,8 @@ def _integrate(nodes: dict, elements: list, q: float, direction: np.ndarray,
 def evaluate(nodes: Dict[int, Sequence[float]], elements: Sequence[dict],
              surface_element_labels: Iterable[int], q_Pa: float,
              direction_global: Sequence[float],
-             reference_point_global: Sequence[float] = (0.0, 0.0, 0.0)) -> dict:
+             reference_point_global: Sequence[float] = (0.0, 0.0, 0.0),
+             relative_tolerance: float = QUADRATURE_RELATIVE_TOLERANCE) -> dict:
     """Integrate a uniform fixed-direction traction over the current surface."""
     q = float(q_Pa)
     if not math.isfinite(q) or q <= 0.0:
@@ -193,12 +194,14 @@ def evaluate(nodes: Dict[int, Sequence[float]], elements: Sequence[dict],
     check = _integrate(nodes_map, elements, q, direction, origin, 'check')
     area_delta = abs(main['area_m2'] - check['area_m2']) / max(main['area_m2'], 1e-30)
     moment_norm = float(np.linalg.norm(check['moment_Nm']))
-    moment_floor = 1e-12 * max(q * check['area_m2'], 1.0)
-    moment_delta = (float(np.linalg.norm(main['moment_Nm'] - check['moment_Nm']))
-                    / moment_norm if moment_norm > moment_floor else None)
-    quadrature_ok = (area_delta <= QUADRATURE_RELATIVE_TOLERANCE
-                     and (moment_delta is None
-                          or moment_delta <= QUADRATURE_RELATIVE_TOLERANCE))
+    moment_absolute_delta = float(np.linalg.norm(
+        main['moment_Nm'] - check['moment_Nm']))
+    force_length_scale = (abs(float(q)) * check['area_m2']
+                          * math.sqrt(check['area_m2']))
+    moment_scale = max(moment_norm, force_length_scale, 1e-30)
+    moment_delta = moment_absolute_delta / moment_scale
+    quadrature_ok = (area_delta <= relative_tolerance
+                     and moment_delta <= relative_tolerance)
     return {
         'schema': SCHEMA,
         'load_model': LOAD_MODEL,
@@ -216,10 +219,12 @@ def evaluate(nodes: Dict[int, Sequence[float]], elements: Sequence[dict],
         'quadrature': {
             'main_area_m2': main['area_m2'], 'check_area_m2': check['area_m2'],
             'area_relative_delta': area_delta,
+            'moment_absolute_delta_Nm': moment_absolute_delta,
+            'moment_scale_Nm': moment_scale,
+            'moment_force_length_scale_Nm': force_length_scale,
             'moment_relative_delta': moment_delta,
-            'relative_tolerance': QUADRATURE_RELATIVE_TOLERANCE,
+            'relative_tolerance': relative_tolerance,
             'usable': bool(quadrature_ok),
-            'moment_floor_Nm': moment_floor,
             'rule_main': 'main', 'rule_check': 'check',
         },
         'note': ('fixed-direction uniform traction integrated over the current surface; '
@@ -239,24 +244,34 @@ def evaluate_state(geometry_path: Path, state_path: Path, contract: dict, step: 
     geometry_labels = {int(element['id']) for element in geometry['elements']}
     if set(labels) != geometry_labels:
         _fail('contract surface membership differs from the geometry element labels')
+    geometry_sha256 = sc.sha256_file(Path(geometry_path))
+    frozen = contract.get('base_geometry')
+    if frozen is not None and geometry_sha256 != frozen.get('sha256'):
+        _fail('geometry differs from the frozen base_geometry')
     current = _state_coordinates(geometry, state_path, step,
                                  contract['membrane']['instance'])
+    if current['source'] == 'base+U' and (
+            frozen is None or geometry_sha256 != frozen.get('sha256')):
+        _fail('U-only current coordinates require the frozen base_geometry')
     nodes = {int(label): current['coords'][geometry['order'][int(label)]]
              for label in geometry['labels']}
     origin = (reference_point_global if reference_point_global is not None
               else traction.get('reference_point_global'))
     if origin is None:
         _fail('traction reference point is not frozen')
+    quadrature = traction.get('quadrature', {})
     result = evaluate(nodes, geometry['elements'], labels,
                       traction.get('magnitude_Pa'), traction.get('direction_global'),
-                      origin)
+                      origin,
+                      relative_tolerance=float(quadrature.get(
+                          'relative_tolerance', QUADRATURE_RELATIVE_TOLERANCE)))
     result.update({
         'step': step,
         'coordinate_source': current['source'],
         'state_path': str(state_path),
         'state_sha256': sc.sha256_file(Path(state_path)),
         'geometry_path': str(geometry_path),
-        'geometry_sha256': sc.sha256_file(Path(geometry_path)),
+        'geometry_sha256': geometry_sha256,
         'surface_sha256': sc.canonical_sha256({
             'surface': surface, 'element_labels': sorted(labels)}),
         'load_model': contract.get('load_model', LOAD_MODEL),

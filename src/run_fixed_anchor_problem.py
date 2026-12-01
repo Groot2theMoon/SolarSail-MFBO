@@ -537,7 +537,8 @@ def _energy_gate(metadata: dict, step: str, gate: dict) -> dict:
 def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: dict,
                       step: str, deck: sc.Deck, applied_force=None,
                       applied_moment=None, prescribed=None,
-                      prescribed_tolerance_m=None) -> dict:
+                      prescribed_tolerance_m=None,
+                      reference_point_global=None) -> dict:
     manifest = config.get('mechanical_screen', {})
     try:
         validate_mechanical_preflight(manifest)
@@ -551,7 +552,12 @@ def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: 
     z = np.load(state)
     membrane_instance = contract['membrane']['instance']
     anchor_sets = contract['outer_anchors']
-    origin = np.zeros(3)
+    origin = (np.zeros(3) if reference_point_global is None
+              else np.asarray(reference_point_global, dtype=float))
+    if origin.shape != (3,) or not _finite(origin):
+        return {'status': 'not_evaluated',
+                'reason': 'mechanical reference point must have three finite components',
+                'gates': {}, 'coverage': {}, 'mechanical_screen_passed': False}
     force_sum = np.zeros(3)
     moment_sum = np.zeros(3)
     anchor_displacements = {}
@@ -576,17 +582,20 @@ def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: 
         if label not in rf_order or label not in u_order:
             anchor_missing.append('%s/%d label missing' % (instance, label))
             continue
+        u_vector = np.asarray(u[u_order[label]], dtype=float)
         if coord is not None:
             coord_order = {int(value): index for index, value in enumerate(clabels)}
             if label in coord_order and _finite(coord):
                 xyz = np.asarray(coord[coord_order[label]], dtype=float)
                 coordinate_source = 'native_COORD'
             else:
-                xyz = np.asarray(deck.instance_point(instance, label), dtype=float)
-                coordinate_source = 'deck_reference'
+                xyz = np.asarray(deck.instance_point(instance, label),
+                                 dtype=float) + u_vector
+                coordinate_source = 'reference+U'
         else:
-            xyz = np.asarray(deck.instance_point(instance, label), dtype=float)
-            coordinate_source = 'deck_reference'
+            xyz = np.asarray(deck.instance_point(instance, label),
+                             dtype=float) + u_vector
+            coordinate_source = 'reference+U'
         if not _finite(xyz):
             anchor_missing.append('%s/%d non-finite coordinate' % (instance, label))
             continue
@@ -595,7 +604,6 @@ def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: 
         force_sum += vector
         moment_sum += np.cross(xyz - origin, vector)
         key = '%s/%d' % (instance, label)
-        u_vector = np.asarray(u[u_order[label]], dtype=float)
         if prescribed and key in prescribed:
             entry = prescribed[key]
             axis = np.asarray(entry['axis'], dtype=float)
@@ -636,7 +644,8 @@ def mechanical_screen(state: Path, metadata_path: Path, contract: dict, config: 
     details['anchor_moment_residual'] = {'value': moment_residual,
                                          'unit': manifest['moment_residual']['unit'],
                                          'scale': manifest['moment_residual']['scale'],
-                                         'tolerance': float(manifest['moment_residual']['abs_tolerance'])}
+                                         'tolerance': float(manifest['moment_residual']['abs_tolerance']),
+                                         'reference_point_global': [float(v) for v in origin]}
     if force_residual is not None and force_residual > float(manifest['force_residual']['abs_tolerance']):
         failures.append('anchor force residual %.3e exceeds gate' % force_residual)
     if moment_residual is not None and moment_residual > float(manifest['moment_residual']['abs_tolerance']):

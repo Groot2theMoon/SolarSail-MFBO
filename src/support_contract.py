@@ -190,6 +190,7 @@ class Deck:
     spring_blocks: List[Block]
     restart_read: List[Block]
     transforms: List[Block]
+    transform_scopes: Dict[int, str]
     unexpected_constraints: List[Block]
     steps: List[str]
 
@@ -360,6 +361,7 @@ def parse_deck(path: Path) -> Deck:
     spring_blocks: List[Block] = []
     restart_read: List[Block] = []
     transforms: List[Block] = []
+    transform_scopes: Dict[int, str] = {}
     unexpected_constraints: List[Block] = []
     steps: List[str] = []
 
@@ -440,6 +442,9 @@ def parse_deck(path: Path) -> Deck:
             instance = block.params.get('instance')
             labels = set(_expand_labels(block.data(), 'generate' in block.flags))
             if instance is not None:
+                if not in_assembly:
+                    raise ContractError('set %r with INSTANCE= is outside *Assembly at line %d'
+                                        % (set_name, block.keyword_line))
                 if instance not in instances:
                     raise ContractError('set %r references unknown instance %r' % (set_name, instance))
                 target = assembly_nsets if name == 'nset' else assembly_elsets
@@ -561,7 +566,15 @@ def parse_deck(path: Path) -> Deck:
                 restart_read.append(block)
             continue
         if name == 'transform':
+            if in_assembly:
+                scope = 'assembly'
+            elif current_part is not None:
+                scope = 'part'
+            else:
+                raise ContractError('*Transform outside part/assembly at line %d'
+                                    % block.keyword_line)
             transforms.append(block)
+            transform_scopes[block.keyword_line] = scope
             continue
         if name in ('equation', 'mpc', 'rigid body', 'connector', 'kinematic'):
             unexpected_constraints.append(block)
@@ -587,7 +600,8 @@ def parse_deck(path: Path) -> Deck:
                 initial_conditions=initial_conditions, couplings=couplings, ties=ties,
                 materials=materials, sections=sections, amplitudes=amplitudes,
                 spring_blocks=spring_blocks, restart_read=restart_read,
-                transforms=transforms, unexpected_constraints=unexpected_constraints,
+                transforms=transforms, transform_scopes=transform_scopes,
+                unexpected_constraints=unexpected_constraints,
                 steps=steps)
 
 
@@ -722,8 +736,15 @@ def _resolve_boundary_rows(deck: Deck, record: BoundaryRecord) -> List[Tuple[str
     return keys
 
 
-def effective_boundary_ledger(deck: Deck) -> List[dict]:
+def effective_boundary_ledger(deck: Deck,
+                              through_step: Optional[str] = None) -> List[dict]:
     """Instance-qualified effective BC ledger, propagating step inheritance."""
+    if through_step is None:
+        step_names = list(deck.steps)
+    else:
+        if through_step not in deck.steps:
+            raise ContractError('unknown boundary-ledger step %r' % through_step)
+        step_names = deck.steps[:deck.steps.index(through_step) + 1]
     state: Dict[Tuple[str, int, int], dict] = {}
     initial_records = [r for r in deck.boundaries if r.scope == 'initial']
     if any(r.op == 'new' for r in initial_records):
@@ -738,7 +759,7 @@ def effective_boundary_ledger(deck: Deck) -> List[dict]:
                 'source': record.name or ('*Boundary@%d' % record.keyword_line),
                 'line': record.keyword_line,
             }
-    for step_name in deck.steps:
+    for step_name in step_names:
         records = [r for r in deck.boundaries if r.scope == step_name]
         if any(r.op == 'new' for r in records):
             state.clear()

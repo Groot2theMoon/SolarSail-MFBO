@@ -45,6 +45,119 @@ def _rewrite(path, old, new):
     path.write_text(text.replace(old, new, 1), encoding='utf-8')
 
 
+def test_generated_assembly_blocks_are_inside_assembly(tmp_path):
+    _, out = _prepared(tmp_path)
+    text = (out / 'ACT-P.inp').read_text(encoding='utf-8')
+    end_assembly = text.index('*End Assembly')
+    first_step = text.index('*Step')
+    assert text.index('*Transform, nset=CABLE_LEFT_ENDSET, type=R') < end_assembly
+    assert text.index('*Elset, elset=SAIL_LOAD_ELSET') < end_assembly
+    assert text.index('*Surface, type=ELEMENT') < end_assembly
+    assert end_assembly < first_step
+    assert 'type=RECTANGULAR' not in text
+    deck = sc.parse_deck(out / 'ACT-P.inp')
+    assert set(deck.transform_scopes.values()) == {'assembly'}
+
+
+def test_parser_rejects_instance_sets_outside_assembly(tmp_path):
+    text = FIXTURE.read_text(encoding='utf-8').replace(
+        '*End Assembly',
+        '*End Assembly\n*Elset, elset=OUTSIDE, instance=MEMBRANE-1\n1', 1)
+    path = tmp_path / 'outside-elset.inp'
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(sc.ContractError, match='outside'):
+        sc.parse_deck(path)
+
+
+def test_parser_rejects_model_scope_transform(tmp_path):
+    text = FIXTURE.read_text(encoding='utf-8').replace(
+        '*End Assembly',
+        '*End Assembly\n*Transform, nset=CABLE_LEFT_ENDSET, type=R\n1,0,0,0,1,0', 1)
+    path = tmp_path / 'outside-transform.inp'
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(sc.ContractError, match='outside part/assembly'):
+        sc.parse_deck(path)
+
+
+def test_transform_type_must_be_cartesian(tmp_path):
+    contract, out = _prepared(tmp_path)
+    _rewrite(out / 'ACT-N.inp', 'type=R', 'type=C')
+    with pytest.raises(cac.ActuationContractError, match='expected R'):
+        cac.validate_stage_deck(out / 'ACT-N.inp', contract, 'ACT-N')
+
+
+def test_transform_set_must_resolve_to_one_end(tmp_path):
+    contract, out = _prepared(tmp_path)
+    path = out / 'ACT-P.inp'
+    text = path.read_text(encoding='utf-8')
+    marker = '*Nset, nset=CABLE_LEFT_ENDSET, instance=Inst_Cable_Left\n'
+    start = text.index(marker) + len(marker)
+    end = text.index('\n', start)
+    text = text[:end] + ', 1' + text[end:]
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(cac.ActuationContractError, match='transform set'):
+        cac.validate_stage_deck(path, contract, 'ACT-P')
+
+
+def test_validation_rejects_duplicate_initial_stress(tmp_path):
+    contract, out = _prepared(tmp_path)
+    retained = contract['initial_stress']['retained_rows']
+    assert retained
+    row = retained[0]
+    values = ', '.join('%.12e' % float(value) for value in row['values'])
+    path = out / 'ACT-C.inp'
+    _rewrite(path, '*Step, name=Step-ACT-P',
+             '*Initial Conditions, type=STRESS\n%s, %s\n*Step, name=Step-ACT-P'
+             % (row['target'], values))
+    with pytest.raises(cac.ActuationContractError, match='duplicate initial-stress'):
+        cac.validate_stage_deck(path, contract, 'ACT-C')
+
+
+def test_validation_rechecks_earlier_stage_totals(tmp_path):
+    contract, out = _prepared(tmp_path)
+    path = out / 'ACT-C.inp'
+    _rewrite(path, 'CABLE_LEFT_ENDSET, 1, 1, 2.000000000000e-03',
+             'CABLE_LEFT_ENDSET, 1, 1, 9.000000000000e-01')
+    with pytest.raises(cac.ActuationContractError, match='ACT-P total for left'):
+        cac.validate_stage_deck(path, contract, 'ACT-C')
+
+
+def test_validation_rejects_hidden_hold_boundary(tmp_path):
+    contract, out = _prepared(tmp_path)
+    path = out / 'ACT-H.inp'
+    text = path.read_text(encoding='utf-8')
+    header = text.index('*Step, name=Step-ACT-H')
+    static = text.index('*Static', header)
+    text = text[:static] + '*Boundary\nCABLE_LEFT_ENDSET, 1, 1, 5.000000000000e-01\n' + text[static:]
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(cac.ActuationContractError, match='ACT-H total for left'):
+        cac.validate_stage_deck(path, contract, 'ACT-H')
+
+
+def test_validation_rejects_readded_actuated_initial_stress(tmp_path):
+    contract, out = _prepared(tmp_path)
+    path = out / 'ACT-C.inp'
+    target = contract['initial_stress']['removed_rows'][0]['target']
+    _rewrite(path, '*Step, name=Step-ACT-P',
+             '*Initial Conditions, type=STRESS\n%s, 9.0e+09, 0., 0.\n*Step, name=Step-ACT-P' % target)
+    with pytest.raises(cac.ActuationContractError, match='re-added initial stress'):
+        cac.validate_stage_deck(path, contract, 'ACT-C')
+
+
+def test_v2_single_stage_cli_does_not_require_geometry(tmp_path):
+    contract, out = _prepared(tmp_path)
+    contract_path = tmp_path / 'contract.json'
+    cac.write_json(contract_path, contract)
+    source = tmp_path / 'source.inp'
+    source.write_bytes(FIXTURE.read_bytes())
+    cli_out = tmp_path / 'cli'
+    assert prep.main(['--source', str(source), '--contract', str(contract_path),
+                      '--outdir', str(cli_out), '--stage', 'ACT-P']) == 0
+    assert prep.main(['--contract', str(contract_path), '--outdir', str(cli_out),
+                      '--stage', 'ACT-N', '--parent', str(cli_out / 'ACT-P.inp')]) == 0
+    assert (cli_out / 'ACT-N.inp').exists()
+
+
 def test_v2_decks_insert_one_surface_and_dsload_only_in_act_n(tmp_path):
     contract, out = _prepared(tmp_path)
     p = sc.parse_deck(out / 'ACT-P.inp')

@@ -363,6 +363,27 @@ def _screen(config, contract, deck, state, meta, applied_force=None):
                                  applied_force=applied_force, applied_moment=None)
 
 
+def test_mechanical_screen_uses_common_reference_point_for_reaction_moment(tmp_path):
+    config, contract, deck, state, meta = _screen_inputs(tmp_path)
+
+    def reaction_force(payload):
+        payload['terminal__Step-SRP__Inst_Cable_Top__RF'] = np.asarray(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+
+    state = _modified_state(state, tmp_path / 'reaction-state.npz', reaction_force)
+    for reference, applied_moment in (
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.5]),
+            ([10.0, 10.0, 0.0], [0.0, 0.0, -9.5])):
+        result = drv.mechanical_screen(
+            state, meta, contract, config, 'Step-SRP', deck,
+            applied_force=[-1.0, 0.0, 0.0],
+            applied_moment=applied_moment,
+            reference_point_global=reference)
+        gate = result['gates']['anchor_moment_residual']
+        assert gate['value'] == pytest.approx(0.0, abs=1e-12)
+        assert gate['reference_point_global'] == reference
+
+
 def test_energy_terminal_uses_exact_step_and_region():
     metadata = {'steps': {
         'Step-GlobalTension': {'energy': {

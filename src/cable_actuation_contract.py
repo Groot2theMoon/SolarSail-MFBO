@@ -130,9 +130,112 @@ def _single_set_node(deck: sc.Deck, name: str, where: str) -> Tuple[str, int, Tu
     return instance, int(label), deck.instance_point(instance, int(label))
 
 
-def _ledger_map(deck: sc.Deck) -> Dict[Tuple[str, int, int], dict]:
+def _ledger_map(deck: sc.Deck,
+                through_step: Optional[str] = None) -> Dict[Tuple[str, int, int], dict]:
     return {(entry['instance'], int(entry['label']), int(entry['dof'])): entry
-            for entry in sc.effective_boundary_ledger(deck)}
+            for entry in sc.effective_boundary_ledger(deck, through_step)}
+
+
+def _validate_boundary_lineage(deck: sc.Deck, source: sc.Deck, contract: dict,
+                               stage_id: str) -> Tuple[dict, set]:
+    source_ledger = _ledger_map(source)
+    allowed_new = {(end['instance'], end['node_label'], dof)
+                   for end in contract['ends'] for dof in range(1, 7)}
+    terminal_totals = None
+    terminal_changed = None
+    for chain_stage in stage_chain(contract, stage_id):
+        chain_id = chain_stage['id']
+        totals = effective_totals(contract, chain_id)
+        ledger = _ledger_map(deck, chain_stage['step_name'])
+        for end in contract['ends']:
+            key = (end['instance'], end['node_label'], 1)
+            entry = ledger.get(key)
+            if entry is None:
+                _fail('stage %s lacks boundary value for %s/%d/1'
+                      % (chain_id, end['instance'], end['node_label']))
+            if not math.isclose(float(entry['value']), totals[end['id']], abs_tol=1e-12):
+                _fail('stage %s total for %s is %r, expected %r'
+                      % (chain_id, end['id'], entry['value'], totals[end['id']]))
+            for dof in range(2, 7):
+                other = ledger.get((end['instance'], end['node_label'], dof))
+                if other is None or abs(float(other['value'])) > 1e-15:
+                    _fail('stage %s end %s DOF %d is not fixed at zero'
+                          % (chain_id, end['id'], dof))
+        changed = set(changed_ends(contract, chain_id))
+        inherited_nonzero = {(end['instance'], end['node_label'], 1)
+                             for end in contract['ends']
+                             if not math.isclose(totals[end['id']], 0.0, abs_tol=1e-15)}
+        for key, entry in source_ledger.items():
+            actual = ledger.get(key)
+            if actual is None:
+                _fail('stage %s lost base boundary %r' % (chain_id, key))
+            if key in inherited_nonzero:
+                continue
+            if not math.isclose(float(actual['value']), float(entry['value']),
+                                abs_tol=1e-15):
+                _fail('stage %s changed non-actuated boundary %r' % (chain_id, key))
+        for key in ledger:
+            if key not in source_ledger and key not in allowed_new:
+                _fail('stage %s introduced an unexpected boundary key %r'
+                      % (chain_id, key))
+        step_records = [record for record in deck.boundaries
+                        if record.scope == chain_stage['step_name']]
+        for end in contract['ends']:
+            has_record = any(any(row.target == end['end_set'] and row.dof1 <= 1 <= row.dof2
+                                 for row in record.rows) for record in step_records)
+            if end['id'] in changed and not has_record:
+                _fail('stage %s lacks a step boundary row for %s'
+                      % (chain_id, end['id']))
+            if end['id'] not in changed and has_record:
+                _fail('stage %s changed inherited end %s' % (chain_id, end['id']))
+        terminal_totals = totals
+        terminal_changed = changed
+    return terminal_totals, terminal_changed
+
+
+def _stress_values_match(left: Sequence[float], right: Sequence[float]) -> bool:
+    return (len(left) == len(right)
+            and all(math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12)
+                    for a, b in zip(left, right)))
+
+
+def _validate_initial_stress(deck: sc.Deck, contract: dict, stage_id: str) -> int:
+    rows = initial_stress_rows(deck)
+    removed_elements = set()
+    for row in contract['initial_stress']['removed_rows']:
+        removed_elements.update(deck.resolve_elset(row['target']))
+    retained = []
+    for row in contract['initial_stress']['retained_rows']:
+        elements = frozenset(deck.resolve_elset(row['target']))
+        if not elements:
+            _fail('retained initial-stress target %r resolves to no elements'
+                  % row['target'])
+        retained.append((elements, tuple(float(v) for v in row['values'])))
+    assignments = []
+    seen_elements = set()
+    for row in rows:
+        elements = frozenset(deck.resolve_elset(row['target']))
+        if not elements:
+            _fail('initial-stress target %r resolves to no elements' % row['target'])
+        if seen_elements & elements:
+            _fail('stage %s has duplicate initial-stress assignment for an element'
+                  % stage_id)
+        seen_elements.update(elements)
+        if elements & removed_elements:
+            _fail('stage %s re-added initial stress on a removed actuated element'
+                  % stage_id)
+        assignments.append((elements, tuple(float(v) for v in row['values'])))
+    for elements, values in assignments:
+        if not any(elements == expected_elements
+                   and _stress_values_match(values, expected_values)
+                   for expected_elements, expected_values in retained):
+            _fail('stage %s has an unexpected initial-stress assignment' % stage_id)
+    for expected_elements, expected_values in retained:
+        if not any(elements == expected_elements
+                   and _stress_values_match(values, expected_values)
+                   for elements, values in assignments):
+            _fail('stage %s lost a retained initial-stress assignment' % stage_id)
+    return len(assignments)
 
 
 def _provenance(text: str) -> dict:
@@ -250,6 +353,17 @@ def _validate_traction(case: dict, deck: sc.Deck, membrane_instance: str,
     origin = np.asarray(traction['reference_point_global'], dtype=float)
     if origin.shape != (3,) or not np.all(np.isfinite(origin)):
         _fail('traction.reference_point_global must have three finite components')
+    quadrature = traction.get('quadrature', {})
+    if not isinstance(quadrature, dict):
+        _fail('traction.quadrature must be an object')
+    relative_tolerance = _finite(
+        quadrature.get('relative_tolerance', 1e-4),
+        'traction.quadrature.relative_tolerance')
+    if relative_tolerance <= 0.0:
+        _fail('traction.quadrature.relative_tolerance must be positive')
+    moment_scale = quadrature.get('moment_scale', 'force_times_length')
+    if moment_scale != 'force_times_length':
+        _fail('traction.quadrature.moment_scale must be force_times_length')
     if traction['distribution'] != 'uniform':
         _fail('traction.distribution must be uniform')
     if traction['area_basis'] != 'current':
@@ -309,6 +423,8 @@ def _validate_traction(case: dict, deck: sc.Deck, membrane_instance: str,
         'follower': False,
         'constant_resultant': False,
         'coordinate_system': 'global',
+        'quadrature': {'relative_tolerance': relative_tolerance,
+                       'moment_scale': moment_scale},
         'surface': surface,
     }
 
@@ -959,12 +1075,15 @@ def _transform_map(deck: sc.Deck) -> Dict[str, dict]:
         rows = block.data()
         if len(rows) != 1:
             _fail('*Transform %r must have exactly one data row' % nset)
+        if nset in transforms:
+            _fail('duplicate *Transform for %r' % nset)
         values = [_finite(token, 'transform value')
                   for token in rows[0][1].split(',') if token.strip()]
         if len(values) != 6:
             _fail('*Transform %r must have six axis components' % nset)
         transforms[nset] = {'keyword_line': block.keyword_line,
-                            'type': block.params.get('type'),
+                            'type': str(block.params.get('type', '')).strip().upper(),
+                            'scope': deck.transform_scopes.get(block.keyword_line),
                             'x': values[:3], 'y': values[3:]}
     return transforms
 
@@ -1012,6 +1131,17 @@ def validate_stage_deck(path: Path, contract: dict, stage_id: str) -> dict:
         if end['end_set'] not in transforms:
             _fail('stage %s lacks *Transform for %s' % (stage_id, end['end_set']))
         actual = transforms[end['end_set']]
+        resolved = deck.resolve_nset(end['end_set'])
+        expected_node = [(end['instance'], int(end['node_label']))]
+        if resolved != expected_node:
+            _fail('stage %s transform set %s resolves to %r, expected %r'
+                  % (stage_id, end['end_set'], resolved, expected_node))
+        if actual.get('type') != 'R':
+            _fail('stage %s transform type for %s is %r, expected R'
+                  % (stage_id, end['end_set'], actual.get('type')))
+        if actual.get('scope') != 'assembly':
+            _fail('stage %s transform for %s is outside the assembly'
+                  % (stage_id, end['end_set']))
         if not np.allclose(actual['x'], expected['x'], atol=1e-9):
             _fail('stage %s transform X differs for %s' % (stage_id, end['end_set']))
         if not np.allclose(actual['y'], expected['y'], atol=1e-9):
@@ -1021,50 +1151,8 @@ def validate_stage_deck(path: Path, contract: dict, stage_id: str) -> dict:
     if extra:
         _fail('stage %s has unexpected transforms %s' % (stage_id, sorted(extra)))
 
-    totals = effective_totals(contract, stage_id)
+    totals, changed = _validate_boundary_lineage(deck, source, contract, stage_id)
     stage = next(item for item in contract['stages'] if item['id'] == stage_id)
-    ledger = _ledger_map(deck)
-    for end in contract['ends']:
-        key = (end['instance'], end['node_label'], 1)
-        entry = ledger.get(key)
-        if entry is None:
-            _fail('stage %s lacks boundary value for %s/%d/1'
-                  % (stage_id, end['instance'], end['node_label']))
-        if not math.isclose(float(entry['value']), totals[end['id']], abs_tol=1e-12):
-            _fail('stage %s total for %s is %r, expected %r'
-                  % (stage_id, end['id'], entry['value'], totals[end['id']]))
-        for dof in range(2, 7):
-            other = ledger.get((end['instance'], end['node_label'], dof))
-            if other is None or abs(float(other['value'])) > 1e-15:
-                _fail('stage %s end %s DOF %d is not fixed at zero'
-                      % (stage_id, end['id'], dof))
-    changed = set(changed_ends(contract, stage_id))
-    inherited_nonzero = {(end['instance'], end['node_label'], 1)
-                         for end in contract['ends']
-                         if not math.isclose(totals[end['id']], 0.0, abs_tol=1e-15)}
-    source_ledger = _ledger_map(source)
-    for key, entry in source_ledger.items():
-        actual = ledger.get(key)
-        if actual is None:
-            _fail('stage %s lost base boundary %r' % (stage_id, key))
-        if key in inherited_nonzero:
-            continue
-        if not math.isclose(float(actual['value']), float(entry['value']), abs_tol=1e-15):
-            _fail('stage %s changed non-actuated boundary %r' % (stage_id, key))
-    allowed_new = {(end['instance'], end['node_label'], dof)
-                   for end in contract['ends'] for dof in range(1, 7)}
-    for key in ledger:
-        if key not in source_ledger and key not in allowed_new:
-            _fail('stage %s introduced an unexpected boundary key %r' % (stage_id, key))
-
-    step_records = [record for record in deck.boundaries if record.scope == stage['step_name']]
-    for end in contract['ends']:
-        has_record = any(any(row.target == end['end_set'] and row.dof1 <= 1 <= row.dof2
-                             for row in record.rows) for record in step_records)
-        if end['id'] in changed and not has_record:
-            _fail('stage %s lacks a step boundary row for %s' % (stage_id, end['id']))
-        if end['id'] not in changed and has_record:
-            _fail('stage %s changed inherited end %s' % (stage_id, end['id']))
     if stage['load_policy'] == 'srp':
         entries = _cload_entries(deck, stage['step_name'])
         if not entries:
@@ -1081,13 +1169,7 @@ def validate_stage_deck(path: Path, contract: dict, stage_id: str) -> dict:
     if any(str(block.params.get('op', 'mod')).lower() != 'new' for block in cload_blocks):
         _fail('stage %s CLOAD must use op=NEW' % stage_id)
 
-    removed_texts = {row['text'] for row in contract['initial_stress']['removed_rows']}
-    retained_texts = {row['text'] for row in contract['initial_stress']['retained_rows']}
-    stage_texts = {row['text'] for row in initial_stress_rows(deck)}
-    if removed_texts & stage_texts:
-        _fail('stage %s retains a removed cable initial-stress row' % stage_id)
-    if not retained_texts <= stage_texts:
-        _fail('stage %s lost a retained initial-stress row' % stage_id)
+    stage_stress_count = _validate_initial_stress(deck, contract, stage_id)
 
     if _constraint_signature(deck) != _constraint_signature(source):
         _fail('stage %s changed coupling/tie/surface membership' % stage_id)
@@ -1100,7 +1182,7 @@ def validate_stage_deck(path: Path, contract: dict, stage_id: str) -> dict:
         'changed_ends': sorted(changed),
         'cload_entries': len(entries),
         'transforms': sorted(transforms),
-        'initial_stress_rows': len(stage_texts),
+        'initial_stress_rows': stage_stress_count,
         'guards': {
             'step_chain_ok': True,
             'transforms_ok': True,
@@ -1306,6 +1388,17 @@ def _validate_stage_deck_v2(path: Path, contract: dict, stage_id: str) -> dict:
         if end['end_set'] not in transforms:
             _fail('stage %s lacks *Transform for %s' % (stage_id, end['end_set']))
         actual = transforms[end['end_set']]
+        resolved = deck.resolve_nset(end['end_set'])
+        expected_node = [(end['instance'], int(end['node_label']))]
+        if resolved != expected_node:
+            _fail('stage %s transform set %s resolves to %r, expected %r'
+                  % (stage_id, end['end_set'], resolved, expected_node))
+        if actual.get('type') != 'R':
+            _fail('stage %s transform type for %s is %r, expected R'
+                  % (stage_id, end['end_set'], actual.get('type')))
+        if actual.get('scope') != 'assembly':
+            _fail('stage %s transform for %s is outside the assembly'
+                  % (stage_id, end['end_set']))
         if not np.allclose(actual['x'], expected['x'], atol=1e-9):
             _fail('stage %s transform X differs for %s' % (stage_id, end['end_set']))
         if not np.allclose(actual['y'], expected['y'], atol=1e-9):
@@ -1314,59 +1407,9 @@ def _validate_stage_deck_v2(path: Path, contract: dict, stage_id: str) -> dict:
     if extra:
         _fail('stage %s has unexpected transforms %s' % (stage_id, sorted(extra)))
 
-    totals = effective_totals(contract, stage_id)
-    stage = next(item for item in contract['stages'] if item['id'] == stage_id)
-    ledger = _ledger_map(deck)
-    for end in contract['ends']:
-        key = (end['instance'], end['node_label'], 1)
-        entry = ledger.get(key)
-        if entry is None:
-            _fail('stage %s lacks boundary value for %s/%d/1'
-                  % (stage_id, end['instance'], end['node_label']))
-        if not math.isclose(float(entry['value']), totals[end['id']], abs_tol=1e-12):
-            _fail('stage %s total for %s is %r, expected %r'
-                  % (stage_id, end['id'], entry['value'], totals[end['id']]))
-        for dof in range(2, 7):
-            other = ledger.get((end['instance'], end['node_label'], dof))
-            if other is None or abs(float(other['value'])) > 1e-15:
-                _fail('stage %s end %s DOF %d is not fixed at zero'
-                      % (stage_id, end['id'], dof))
-    changed = set(changed_ends(contract, stage_id))
-    inherited_nonzero = {(end['instance'], end['node_label'], 1)
-                         for end in contract['ends']
-                         if not math.isclose(totals[end['id']], 0.0, abs_tol=1e-15)}
-    source_ledger = _ledger_map(source)
-    for key, entry in source_ledger.items():
-        actual = ledger.get(key)
-        if actual is None:
-            _fail('stage %s lost base boundary %r' % (stage_id, key))
-        if key in inherited_nonzero:
-            continue
-        if not math.isclose(float(actual['value']), float(entry['value']), abs_tol=1e-15):
-            _fail('stage %s changed non-actuated boundary %r' % (stage_id, key))
-    allowed_new = {(end['instance'], end['node_label'], dof)
-                   for end in contract['ends'] for dof in range(1, 7)}
-    for key in ledger:
-        if key not in source_ledger and key not in allowed_new:
-            _fail('stage %s introduced an unexpected boundary key %r' % (stage_id, key))
+    totals, changed = _validate_boundary_lineage(deck, source, contract, stage_id)
 
-    step_records = [record for record in deck.boundaries
-                    if record.scope == stage['step_name']]
-    for end in contract['ends']:
-        has_record = any(any(row.target == end['end_set'] and row.dof1 <= 1 <= row.dof2
-                             for row in record.rows) for record in step_records)
-        if end['id'] in changed and not has_record:
-            _fail('stage %s lacks a step boundary row for %s' % (stage_id, end['id']))
-        if end['id'] not in changed and has_record:
-            _fail('stage %s changed inherited end %s' % (stage_id, end['id']))
-
-    removed_texts = {row['text'] for row in contract['initial_stress']['removed_rows']}
-    retained_texts = {row['text'] for row in contract['initial_stress']['retained_rows']}
-    stage_texts = {row['text'] for row in initial_stress_rows(deck)}
-    if removed_texts & stage_texts:
-        _fail('stage %s retains a removed cable initial-stress row' % stage_id)
-    if not retained_texts <= stage_texts:
-        _fail('stage %s lost a retained initial-stress row' % stage_id)
+    stage_stress_count = _validate_initial_stress(deck, contract, stage_id)
 
     stage_signature = _constraint_signature(deck)
     stage_signature['surfaces'] = {key: value for key, value in
@@ -1386,7 +1429,7 @@ def _validate_stage_deck_v2(path: Path, contract: dict, stage_id: str) -> dict:
         'changed_ends': sorted(changed),
         'dsload_steps': ['Step-ACT-N'] if 'Step-ACT-N' in expected_steps else [],
         'transforms': sorted(transforms),
-        'initial_stress_rows': len(stage_texts),
+        'initial_stress_rows': stage_stress_count,
         'guards': {
             'step_chain_ok': True,
             'surface_ok': True,

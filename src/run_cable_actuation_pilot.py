@@ -277,6 +277,15 @@ def build_current_geometry(base_geometry: Path, state_path: Path, contract: dict
             'source': source, 'labels': len(base_labels)}
 
 
+def _check_v2_geometry(geometry_path: Path, contract: dict, deck_path: Path) -> dict:
+    identity = prep.validate_geometry_identity(geometry_path, contract, deck_path)
+    frozen = contract.get('base_geometry')
+    if frozen is not None:
+        if identity['sha256'] != frozen.get('sha256'):
+            raise PilotError('geometry differs from the frozen base_geometry')
+    return identity
+
+
 def _reference_labels(deck_path: Path, contract: dict) -> np.ndarray:
     deck = sc.parse_deck(Path(deck_path))
     part = deck.parts[contract['membrane']['part']]
@@ -296,6 +305,7 @@ def pilot_screening(contract: dict, stage_id: str, deck_path: Path,
     """
     is_v2 = contract.get('schema') == cac.SCHEMA_V2
     loads = None
+    reference_point = [0.0, 0.0, 0.0]
     if is_v2:
         if applied is None:
             return {'status': 'unavailable', 'mechanical_screen_passed': False,
@@ -305,6 +315,10 @@ def pilot_screening(contract: dict, stage_id: str, deck_path: Path,
                     'load_model': contract.get('load_model')}
         applied_force = applied.get('force_N')
         applied_moment = applied.get('moment_Nm')
+        reference_point = applied.get('reference_point_global')
+        if reference_point is None:
+            reference_point = contract.get('traction', {}).get(
+                'reference_point_global')
         if applied_force is None or applied_moment is None:
             return {'status': 'unavailable', 'mechanical_screen_passed': False,
                     'stage': stage_id,
@@ -342,10 +356,12 @@ def pilot_screening(contract: dict, stage_id: str, deck_path: Path,
         Path(state_path), Path(metadata_path), screening_contract, config,
         _stage_step(contract, stage_id), deck,
         applied_force=applied_force, applied_moment=applied_moment,
-        prescribed=prescribed, prescribed_tolerance_m=tolerance)
+        prescribed=prescribed, prescribed_tolerance_m=tolerance,
+        reference_point_global=reference_point)
     result['stage'] = stage_id
     result['applied_loads'] = {'force_N': applied_force, 'moment_Nm': applied_moment,
                                'load_model': contract.get('load_model'),
+                               'reference_point_global': reference_point,
                                'area_basis': 'current' if is_v2 else 'srp_cload'}
     if is_v2:
         result['traction'] = applied
@@ -802,6 +818,14 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
             prep.prepare_stage(parent_deck, current_geometry['path'], contract, stage_id,
                                deck_path, prepare_ledger_path)
 
+    v2_geometry_path = None
+    if is_v2:
+        v2_geometry_path = geometry
+        if v2_geometry_path is None and contract.get('base_geometry'):
+            v2_geometry_path = Path(contract['base_geometry']['path'])
+        if v2_geometry_path is not None:
+            _check_v2_geometry(Path(v2_geometry_path), contract, deck_path)
+
     cac.write_json(outdir / 'extraction-contract.json',
                    cac.extraction_contract(contract))
     ledger = PilotLedger(outdir / 'submission-ledger.json', contract['submission_budget'])
@@ -822,13 +846,10 @@ def run_stage(contract_path: Path, stage_id: str, outdir: Path, *,
         raise PreflightError('contract approval flag changed; preparation contract is invalid')
 
     if is_v2:
-        geometry_path = geometry
-        if geometry_path is None and contract.get('base_geometry'):
-            geometry_path = Path(contract['base_geometry']['path'])
         return _execute_fixed_traction(
             contract, stage_id, deck_path, prepare_ledger_path, outdir, ledger,
             submitter, runner, extractor, receipt_validator, screening_fn,
-            parent_doc, parent_labels, geometry_path)
+            parent_doc, parent_labels, v2_geometry_path)
     if stage_id == 'ACT-P':
         return _execute_preload(contract, stage_id, deck_path, prepare_ledger_path,
                                 outdir, ledger, submitter, runner, extractor,
